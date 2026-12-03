@@ -1,0 +1,877 @@
+# 台灣統一發票 OCR 欄位擷取（taiwan_invoice_ocr）
+
+從發票圖片擷取 5 個欄位：發票類型、發票號碼、期別、開立日期、賣方統一編號。
+
+提供三種使用方式，底層是同一套程式：
+
+| 方式 | 入口 | 用途 |
+|---|---|---|
+| 指令列 | `invoice_extract.py` | 批次處理、計算準確率、研究規則 |
+| REST API | `app/`（FastAPI） | 給其他系統呼叫 |
+| Demo 網頁 | `ui/streamlit_app.py`（Streamlit） | 上傳圖片、看結果 |
+
+## 目錄
+
+- [功能概要](#功能概要)
+- [OCR 引擎與合規](#ocr-引擎與合規)
+- [快速開始](#快速開始)
+- [本機安裝](#本機安裝)
+- [指令列](#指令列)
+- [REST API](#rest-api)
+- [Demo 網頁](#demo-網頁)
+- [Docker](#docker)
+- [對外開放（Cloudflare Tunnel）](#對外開放cloudflare-tunnel)
+- [時間的量測方式](#時間的量測方式)
+- [資料處理與暫存檔](#資料處理與暫存檔)
+- [準確率](#準確率)
+- [樣本與標註](#樣本與標註)
+- [測試](#測試)
+- [專案結構](#專案結構)
+- [環境變數](#環境變數)
+- [已知限制](#已知限制)
+
+## 功能概要
+
+- **電子發票**：優先解析 QR Code／一維條碼；條碼解不出來的部分才用 OCR 文字補。
+- **其他發票**（二聯式、三聯式、收銀機、電子計算機）：先 OCR，再用規則擷取。
+- 讀不出來或無法確定的欄位輸出空字串 `""`，程式不會硬猜。
+
+輸出格式：
+
+```json
+{
+  "invoiceType": "收銀機統一發票",
+  "invoiceNumber": "QD-18948547",
+  "invoicePeriod": "10212",
+  "invoiceDate": "2013-12-05",
+  "sellerBan": "31937799",
+  "source": "ocr"
+}
+```
+
+| 欄位 | 說明 |
+|---|---|
+| `invoiceType` | 二聯式發票、三聯式發票、收銀機統一發票、電子計算機統一發票、電子發票 |
+| `invoiceNumber` | 字軌 + 8 碼數字，例如 `EF-74834078` |
+| `invoicePeriod` | 民國年 3 碼 + 該期結束月份 2 碼，例如 `11510` 是民國 115 年 9-10 月 |
+| `invoiceDate` | 開立日期，西元 `YYYY-MM-DD` |
+| `sellerBan` | 賣方統一編號，8 碼 |
+| `source` | 資料來源，見下表 |
+
+`source` 的三種值（電子發票的處理順序）：
+
+| 條碼掃描的結果 | 欄位來源 | `source` |
+|---|---|---|
+| 左邊的 QR Code 解得出來 | 5 個欄位都來自 QR Code | `barcode` |
+| 只讀到一維條碼 | 號碼、期別來自一維條碼；日期、賣方統編由 OCR 文字補 | `barcode+ocr` |
+| 沒有電子發票的條碼 | 5 個欄位都由 OCR 文字擷取 | `ocr` |
+
+條碼的內容有檢查碼保護，OCR 讀的文字沒有，所以 `barcode` 的可信度最高。下游可以用 `source` 決定哪些要人工覆核。
+
+**接受的圖片格式**：`png`、`jpg`、`jpeg`、`bmp`、`tif`、`tiff`、`webp`。不接受 PDF、HEIC、GIF。
+檢查的是檔案內容而不是副檔名，把 GIF 改名成 `.png` 一樣會被拒絕。
+
+## OCR 引擎與合規
+
+| 代號 | 引擎 | 合規 | 哪裡能用 | 說明 |
+|---|---|---|---|---|
+| `apple` | Apple Vision | 是 | 只有 macOS 本機 | 準確率在合規的引擎裡最高。模型在作業系統裡，不必下載。 |
+| `easyocr` | EasyOCR | 是 | macOS、Linux、Docker | 開源。準確率明顯較低。 |
+| `paddle` | PaddleOCR | **否** | macOS、Linux、Docker | 中國大陸百度的產品，**政府專案不得使用**，只當對照組。 |
+
+- PaddleOCR 是選用安裝（`requirements-paddle.txt`）。不裝它，其他功能照常運作，引擎清單裡不會出現可用的 `paddle`。
+- 引擎能不能用是執行時偵測的。API 的 `GET /api/v1/engines` 與 Demo 網頁的側邊欄會列出每個引擎的狀態與不能用的原因。
+
+> **Docker 裡沒有 Apple Vision。** Docker 容器跑的是 Linux，即使主機是 Mac 也一樣。
+> 所以 Docker image 裡合規的引擎只有 EasyOCR。要用 Apple Vision，必須在 Mac 上直接執行（見[本機安裝](#本機安裝)）。
+
+## 快速開始
+
+**在 Mac 上直接執行（可以用 Apple Vision）**
+
+```bash
+cd taiwan_invoice_ocr
+sh scripts/setup_mac.sh            # 第一次才需要：建立 .venv、安裝套件、下載模型
+sh scripts/run_local.sh            # 啟動 REST API + Demo 網頁
+```
+
+打開 http://localhost:8501 （Demo 網頁）或 http://localhost:8000/docs （API 文件）。按 `Ctrl+C` 結束。
+
+要連 PaddleOCR 一起裝（三個引擎都能選，展示／對照用）：`sh scripts/setup_mac.sh --paddle`。
+
+**用 Docker 執行（只有 EasyOCR）**
+
+```bash
+docker build -t taiwan-invoice-ocr-demo .
+docker run --rm -p 8501:8501 -p 8000:8000 taiwan-invoice-ocr-demo
+```
+
+## 本機安裝
+
+需要 Python 3.13，全部使用同一個虛擬環境 `.venv`。
+
+```bash
+# macOS 沒有 Python 3.13 的話：brew install python@3.13
+python3.13 -m venv .venv
+source .venv/bin/activate
+
+pip install -r requirements.txt          # 核心：條碼、EasyOCR、Apple Vision（僅 macOS）
+pip install -r requirements-api.txt      # REST API
+pip install -r requirements-ui.txt       # Demo 網頁
+pip install -r requirements-dev.txt      # 測試（選用）
+pip install -r requirements-paddle.txt   # PaddleOCR（選用，不合規，僅對照）
+```
+
+| 檔案 | 內容 |
+|---|---|
+| `requirements.txt` | easyocr、zxing-cpp、pillow、numpy、opencv；macOS 上另外安裝 pyobjc-framework-Vision |
+| `requirements-api.txt` | fastapi、uvicorn、python-multipart、pydantic-settings |
+| `requirements-ui.txt` | streamlit、requests |
+| `requirements-paddle.txt` | paddlepaddle、paddleocr |
+| `requirements-dev.txt` | pytest、httpx |
+
+EasyOCR 和 PaddleOCR 第一次使用時會自動下載模型（EasyOCR 到 `~/.EasyOCR`，PaddleOCR 到 `~/.paddlex`）。
+想先下載好可以執行 `python scripts/download_models.py`。
+
+離開虛擬環境用 `deactivate`。
+
+## 指令列
+
+以下指令都在專案資料夾裡、啟用 `.venv` 後執行。
+
+### 擷取發票欄位：`extract`
+
+```bash
+# 單張發票，預設用 Apple Vision
+python invoice_extract.py extract 發票.jpg
+
+# 多張，或整個資料夾（包含子資料夾）
+python invoice_extract.py extract 發票1.jpg 發票2.png
+python invoice_extract.py extract 統一發票Samples/二聯式發票/
+
+# 換引擎：apple（預設）、easyocr、paddle
+python invoice_extract.py extract 發票.jpg --engine easyocr
+
+# 結果另外存成 JSON 檔
+python invoice_extract.py extract 資料夾/ --json result.json
+```
+
+結果以 JSON 印在標準輸出（stdout），時間印在標準錯誤（stderr），所以用 `> result.json` 轉存時只會存到 JSON：
+
+```
+[時間] 套件載入：0.06 秒
+[時間] 模型載入（apple）：0.29 秒
+[時間] 收銀機統一發票5.png：條碼 0.02｜OCR 0.38｜規則 0.00｜辨識擷取合計 0.40 秒
+[時間] apple｜模型載入 0.29 秒｜辨識擷取 1 張共 0.40 秒，平均每張 0.40 秒（條碼 0.02、OCR 0.38、規則 0.00）
+{
+  "統一發票Samples/收銀機統一發票/收銀機統一發票5.png": {
+    "invoiceType": "收銀機統一發票",
+    "invoiceNumber": "QD-18948547",
+    "invoicePeriod": "10212",
+    "invoiceDate": "2013-12-05",
+    "sellerBan": "31937799",
+    "source": "ocr"
+  }
+}
+```
+
+### 計算準確率：`eval`
+
+跟標註答案比對，列出各引擎的準確率和每一筆錯誤。
+
+```bash
+# 驗證集（預設），這台機器上可用的引擎都跑
+python invoice_extract.py eval 統一發票Samples
+
+# 指定範圍：train（研究集）、test（驗證集）、all（全部）
+python invoice_extract.py eval 統一發票Samples --split all
+
+# 只看一個引擎
+python invoice_extract.py eval 統一發票Samples --engine apple
+
+# 只看總分，不列錯誤明細
+python invoice_extract.py eval 統一發票Samples -q
+
+# 使用快取（反覆調整規則時用，第二次起不必重新辨識）
+python invoice_extract.py eval 統一發票Samples --cache
+```
+
+比對方式是字串完全相同才算對。答案是空字串時，程式也輸出空字串才算對。
+
+輸出範例（每個引擎一段）：
+
+```
+[時間] apple｜模型載入 0.29 秒｜辨識擷取 20 張共 9.10 秒，平均每張 0.46 秒（條碼 1.52、OCR 7.56、規則 0.02）
+
+##### apple｜test｜20 張｜整張全對 11/20 = 55.0%｜全部欄位 90/100 = 90.0%
+  類型                整張全對       invoiceType    invoiceNumber  invoicePeriod  invoiceDate    sellerBan
+  三聯式發票          1/2  50%       2/2 100%       2/2 100%       2/2 100%       1/2  50%       2/2 100%
+  二聯式發票          1/7  14%       7/7 100%       7/7 100%       6/7  86%       1/7  14%       7/7 100%
+  …
+  合計                11/20  55%     20/20 100%     18/20  90%     19/20  95%     13/20  65%     20/20 100%
+  錯誤明細：
+  三聯式發票5         invoiceDate    辨識=（空）            答案=2013-10-01
+  …
+```
+
+- **整張全對**：以張為單位，5 個欄位都對才算對。
+- **各欄位**：該欄位答對的張數。
+- **全部欄位**：所有欄位合計，一張圖算 5 個欄位。
+- 類型是依標註答案分組，不是依程式判斷的類型。
+
+### 看 OCR 原始文字：`dump`
+
+某個欄位抓錯時，用來確認是 OCR 讀錯，還是規則沒涵蓋。
+
+```bash
+python invoice_extract.py dump 發票.jpg                    # Apple Vision
+python invoice_extract.py dump 發票.jpg --engine easyocr
+python invoice_extract.py dump 發票.jpg --engine barcode   # 看條碼掃到什麼
+```
+
+每一行是一個文字框：`[信心值] (左上座標)-(右下座標) 文字`。
+
+### 快取（`--cache`）
+
+- **預設不使用**，每次都重新辨識，不會在磁碟上留下任何東西。
+- 三個指令都可以加 `--cache`：辨識結果存到 `.ocr_cache/`，同一張圖、同一個引擎下次直接讀取。
+- `.ocr_cache/` 會永久保留每張圖的 OCR 文字（含買受人、統編等），只適合研究規則時用。清掉就 `rm -rf .ocr_cache`。
+- REST API 不會使用快取，也沒有開關可以打開。
+
+### 單獨執行各支 OCR 程式
+
+每支程式都可以單獨執行，並會印出模型載入與辨識的時間。用 `--help` 查看所有選項。
+
+| 程式 | 用途 | 範例 |
+|---|---|---|
+| `apple_ocr.py` | Apple Vision 文字辨識（僅 macOS） | `python apple_ocr.py 圖片.jpg` |
+| `ocr.py` | EasyOCR 文字辨識（可加 `--barcode`） | `python ocr.py 圖片.jpg` |
+| `paddle_ocr.py` | PaddleOCR 文字辨識（不合規，僅對照） | `python paddle_ocr.py 圖片.jpg --max-side 2000` |
+| `scan_barcode.py` | 一維條碼與 QR Code 掃描 | `python scan_barcode.py 圖片.jpg` |
+| `paddle_vl.py` | PaddleOCR-VL 文件解析，輸出 Markdown（不合規） | `python paddle_vl.py 文件.png` |
+
+三支 OCR 程式共用的選項：`--json 檔案`（存成 JSON）、`--annotate 資料夾`（輸出畫上辨識框的圖）、`--merge-lines`（同一行的文字合併）、`--order raw`（保留引擎原始順序）。
+
+輸出範例：
+
+```
+[時間] 模型載入：0.00 秒（Apple Vision 由系統提供，不需載入模型檔）
+
+=== samples/test.png ===
+  1. [1.00] 歡迎使用文字辨識
+  2. [0.50] Hello EasyOCR 2026
+  3. [0.50] 台北市信義區 電話 02-1234-5678
+[時間] 辨識：0.14 秒
+
+[時間] 模型載入 0.00 秒｜辨識 1 張共 0.14 秒（平均每張 0.14 秒）
+```
+
+## REST API
+
+### 啟動
+
+```bash
+uvicorn app.main:app --port 8000
+```
+
+- API 文件（Swagger UI）：http://localhost:8000/docs
+- 啟動時會預先載入預設引擎的模型，載入時間寫在 log：`模型載入完成：apple，0.26 秒`
+- Log 寫在終端機與 `logs/app.log`（見 [Log](#log)）。
+- 模型放在服務的行程裡，只載入一次，所有請求共用。
+
+共有 3 個端點：
+
+| 端點 | 用途 |
+|---|---|
+| `POST /api/v1/invoice-ocr` | 上傳發票圖片，回傳欄位與時間 |
+| `GET /api/v1/engines` | 列出 OCR 引擎的狀態 |
+| `GET /health` | 健康檢查 |
+
+### `GET /health`
+
+```bash
+curl http://localhost:8000/health
+# {"status":"ok"}
+```
+
+沒有可用的引擎，或啟動時模型載入失敗，回傳 503。
+
+### `GET /api/v1/engines`
+
+```bash
+curl http://localhost:8000/api/v1/engines
+```
+
+```json
+{
+  "default_engine": "apple",
+  "engines": [
+    {
+      "name": "apple",
+      "label": "Apple Vision",
+      "available": true,
+      "unavailable_reason": "",
+      "compliant": true,
+      "note": "macOS 內建，只能在 macOS 上直接執行；Docker 容器裡是 Linux，無法使用。",
+      "loaded": true,
+      "model_load_s": 0.259
+    },
+    {
+      "name": "easyocr",
+      "label": "EasyOCR",
+      "available": true,
+      "unavailable_reason": "",
+      "compliant": true,
+      "note": "開源（Jaided AI），可在 Docker 裡執行；準確率明顯低於其他兩個。",
+      "loaded": false,
+      "model_load_s": null
+    }
+  ],
+  "accepted_formats": ["bmp", "jpeg", "jpg", "png", "tif", "tiff", "webp"],
+  "max_upload_mb": 20
+}
+```
+
+### `POST /api/v1/invoice-ocr`
+
+上傳一張發票圖片（`multipart/form-data`）。
+
+| 欄位 | 必填 | 說明 |
+|---|---|---|
+| `file` | 是 | 發票圖片。接受 png、jpg、jpeg、bmp、tif、tiff、webp，上限 20 MB |
+| `engine` | 否 | `apple`、`easyocr`、`paddle`。不填就用預設引擎 |
+
+```bash
+curl -F "file=@發票.jpg" -F "engine=apple" http://localhost:8000/api/v1/invoice-ocr
+```
+
+```json
+{
+  "filename": "發票.jpg",
+  "engine": "apple",
+  "result": {
+    "invoiceType": "收銀機統一發票",
+    "invoiceNumber": "QD-18948547",
+    "invoicePeriod": "10212",
+    "invoiceDate": "2013-12-05",
+    "sellerBan": "31937799",
+    "source": "ocr"
+  },
+  "timing": {
+    "model_load_s": 0.0,
+    "barcode_s": 0.015,
+    "ocr_s": 0.383,
+    "rules_s": 0.002,
+    "total_s": 0.4
+  },
+  "engine_model_load_s": 0.259,
+  "processing_time_s": 0.407
+}
+```
+
+| 欄位 | 說明 |
+|---|---|
+| `result` | 發票欄位，格式與指令列的輸出相同 |
+| `timing.model_load_s` | **這次請求**花在載入模型的時間。模型已載入就是 0 |
+| `timing.barcode_s` | 條碼掃描 |
+| `timing.ocr_s` | OCR 辨識（整張圖，加上裁切的號碼小圖） |
+| `timing.rules_s` | 規則擷取與裁切前處理 |
+| `timing.total_s` | 以上合計 |
+| `engine_model_load_s` | 這個引擎的模型當初載入花的時間；還沒載入過是 `null` |
+| `processing_time_s` | 整個請求的處理時間（含讀取上傳內容與解碼圖片） |
+
+Python 呼叫範例：
+
+```python
+import requests
+
+with open("發票.jpg", "rb") as f:
+    resp = requests.post("http://localhost:8000/api/v1/invoice-ocr",
+                         files={"file": f}, data={"engine": "apple"})
+print(resp.json()["result"])
+```
+
+### 錯誤處理
+
+所有錯誤回傳統一格式：
+
+```json
+{"error": {"code": "UNSUPPORTED_FORMAT", "message": "描述錯誤的訊息"}}
+```
+
+| 情境 | HTTP Status | `code` |
+|---|---|---|
+| 沒有附檔案、檔案是空的、引擎代號不存在 | 422 | `INVALID_INPUT` |
+| 檔案不是接受的圖片格式 | 415 | `UNSUPPORTED_FORMAT` |
+| 檔案超過大小上限 | 413 | `FILE_TOO_LARGE` |
+| 指定的引擎在這台機器上不能用（例如 Docker 裡指定 `apple`） | 400 | `ENGINE_UNAVAILABLE` |
+| 沒有任何可用的引擎，或模型載入失敗 | 503 | `NO_ENGINE`／`MODEL_NOT_READY` |
+| 未預期的錯誤 | 500 | `INTERNAL_ERROR` |
+
+### Log
+
+REST API 的 log 同時輸出到兩個地方，每筆是一行 JSON：
+
+- **終端機（stdout）**：用 Docker 時就是 `docker logs 容器名稱` 看到的內容。
+- **log 檔**：`logs/app.log`（Docker 裡是 `/app/logs/app.log`）。每日午夜換檔，單檔超過 20 MB 也換檔，保留最近 30 個歷史檔，檔名像 `app.log.2026-12-03`。
+
+記錄的內容：
+
+| 事件 | `message` | 附帶的欄位 |
+|---|---|---|
+| 服務啟動 | `Application starting up…`、`Application ready…` | 預設引擎 |
+| 模型載入 | `模型載入完成：apple，0.28 秒` | `engine`、`model_load_s` |
+| 每次辨識 | `invoice-ocr completed` | `engine`、`source`、`empty_fields`（幾個欄位是空的）、`image_bytes`、各階段時間 |
+| 每個請求 | `request completed` | `method`、`path`、`status_code`、`processing_time_ms`、`content_length` |
+| 未預期的錯誤 | `Unhandled exception` | `exception`（完整的錯誤堆疊） |
+
+```json
+{"timestamp": "2026-12-03T16:52:35.025+08:00", "level": "INFO", "logger": "app", "message": "invoice-ocr completed", "engine": "apple", "source": "ocr", "empty_fields": 0, "image_bytes": 657528, "model_load_s": 0.0, "barcode_s": 0.017, "ocr_s": 0.349, "rules_s": 0.003, "total_s": 0.369}
+{"timestamp": "2026-12-03T16:52:35.026+08:00", "level": "INFO", "logger": "app", "message": "request completed", "method": "POST", "path": "/api/v1/invoice-ocr", "status_code": 200, "processing_time_ms": 380.46, "content_length": "657743"}
+```
+
+**不記錄**：圖片內容、上傳的檔名、辨識出來的文字、發票欄位的值（號碼、統編、日期等）。
+
+- 只想輸出到終端機、不寫檔：`LOG_TO_FILE=false`
+- 換資料夾：`LOG_DIR=/path/to/logs`
+- Docker 要把 log 檔留在主機上，啟動時掛載資料夾：`docker run -v ./logs:/app/logs …`（docker compose 已經設好）。沒有掛載的話，log 檔會隨容器刪除而消失。
+- 指令列（`invoice_extract.py` 等）不寫 log 檔，訊息只印在終端機。
+- Demo 網頁（Streamlit）本身不寫 log 檔；辨識都是透過 API，所以紀錄在 API 的 log 裡。
+
+## Demo 網頁
+
+```bash
+# 先啟動 API，再啟動網頁（兩個終端機）
+uvicorn app.main:app --port 8000
+streamlit run ui/streamlit_app.py
+
+# 或用一個指令同時啟動兩者
+sh scripts/run_local.sh
+```
+
+打開 http://localhost:8501 。
+
+- **選擇引擎**：左側選單列出這台機器上可用的引擎。不合規的引擎會標示出來。
+- **上傳圖片**：只能選接受的格式（png、jpg、jpeg、bmp、tif、tiff、webp），頁面上有說明；一次一張，上限 20 MB。
+- **顯示內容**：左邊是上傳的圖片，右邊是擷取結果的 JSON（可下載）、資料來源，以及模型載入與辨識擷取花的時間。
+- **引擎狀態**：側邊欄顯示每個引擎的模型載入了沒、載入花了多久。
+
+**模型只載入一次。** 網頁本身不載入模型，它只是把圖片用 HTTP 送給 REST API。模型在 API 的行程裡，
+網頁重新整理、換圖片、開多個分頁、多人同時使用，都共用同一份模型。
+同一張圖配同一個引擎的結果會留在頁面上，畫面重繪時不會重新辨識。
+
+API 不在 `http://localhost:8000` 時，用環境變數指定：`API_URL=http://主機:埠 streamlit run ui/streamlit_app.py`。
+
+## Docker
+
+一個 `Dockerfile`，兩個 image：
+
+| image | 建置指令 | 內容 | 埠 | 大小 |
+|---|---|---|---|---|
+| Demo（API + 網頁） | `docker build -t taiwan-invoice-ocr-demo .` | REST API 與 Streamlit 網頁在同一個容器 | 8501、8000 | 約 3.2 GB |
+| Demo + PaddleOCR | `docker build --build-arg WITH_PADDLE=1 -t taiwan-invoice-ocr-demo:paddle .` | 同上，多了 PaddleOCR（不合規，僅對照／展示） | 8501、8000 | 約 4.5 GB |
+| 只有 REST API | `docker build --target api -t taiwan-invoice-ocr-api .` | 只有 REST API | 8000 | 約 2.8 GB |
+
+- 基底是 `python:3.13-slim`。
+- 模型在建置時下載並存進 image，執行時不需要連網。
+- 第一次建置要下載 PyTorch 與模型，約需 10 分鐘（視網路而定）。
+- **容器裡沒有 Apple Vision**，預設可用的引擎只有 EasyOCR。
+
+### 建置與執行
+
+```bash
+# Demo
+docker build -t taiwan-invoice-ocr-demo .
+docker run --rm -p 8501:8501 -p 8000:8000 taiwan-invoice-ocr-demo
+# 網頁 http://localhost:8501 　API 文件 http://localhost:8000/docs
+
+# 只有 REST API
+docker build --target api -t taiwan-invoice-ocr-api .
+docker run --rm -p 8000:8000 taiwan-invoice-ocr-api
+```
+
+容器啟動時會先載入模型，看到下面的訊息就可以用了：
+
+```
+REST API 已就緒：http://localhost:8000/docs
+Demo 網頁：http://localhost:8501
+```
+
+要保留 log 檔就加上 `-v ./logs:/app/logs`：
+
+```bash
+docker run --rm -p 8501:8501 -p 8000:8000 -v ./logs:/app/logs taiwan-invoice-ocr-demo
+```
+
+停止容器按 `Ctrl+C`。
+
+或用 docker compose：
+
+```bash
+docker compose up --build                       # Demo
+docker compose --profile api up --build api     # 只有 REST API
+```
+
+### 搬到另一台 Mac
+
+另一台 Mac 要先安裝並啟動 Docker Desktop。
+
+**做法一：在另一台 Mac 上建置。** 把專案資料夾複製過去，執行上面的 `docker build`。
+不必複製 `.venv`、`.ocr_cache`、`統一發票Samples`，它們不會進 image。
+
+**做法二：匯出 image 檔，另一台不必建置也不必連網。**
+
+```bash
+# 這台
+docker save taiwan-invoice-ocr-demo | gzip > taiwan-invoice-ocr-demo.tar.gz
+
+# 另一台
+docker load < taiwan-invoice-ocr-demo.tar.gz
+docker run --rm -p 8501:8501 -p 8000:8000 taiwan-invoice-ocr-demo
+```
+
+兩台 Mac 的處理器要同一種。Apple Silicon（M 系列）建出來的是 `linux/arm64` 的 image，在 Intel Mac 上不能直接用。
+要給 Intel Mac 用，建置時加 `--platform linux/amd64`（這個組合沒有實際測試過）：
+
+```bash
+docker buildx build --platform linux/amd64 -t taiwan-invoice-ocr-demo:amd64 --load .
+```
+
+### 另一台 Mac 要用 Apple Vision：不經過 Docker，直接啟動
+
+Docker 容器裡沒有 Apple Vision，沒有設定可以繞過。要在另一台 Mac 展示 Apple Vision（或三個引擎一起比較），做法是直接啟動：
+
+1. 那台 Mac 先裝好 Python 3.13：`brew install python@3.13`
+2. 把專案資料夾複製過去。不必複製 `.venv`（虛擬環境不能搬，要在那台重建）、`.ocr_cache`。
+3. 在專案資料夾裡執行：
+
+```bash
+sh scripts/setup_mac.sh --paddle   # 不要 PaddleOCR 就拿掉 --paddle
+sh scripts/run_local.sh
+```
+
+安裝時需要連網（下載套件與模型）。裝好之後啟動不需要連網。
+
+| | 直接啟動 | Docker |
+|---|---|---|
+| Apple Vision | 有 | 沒有 |
+| EasyOCR | 有 | 有 |
+| PaddleOCR | 加 `--paddle` 才有 | 用 `WITH_PADDLE=1` 建置才有 |
+| 那台 Mac 要準備 | Python 3.13；安裝時連網 | Docker Desktop |
+
+### 加入 PaddleOCR（不合規，僅對照）
+
+預設的 image **不含** PaddleOCR。要當對照組時在建置時加參數：
+
+```bash
+docker build --build-arg WITH_PADDLE=1 -t taiwan-invoice-ocr-demo:paddle .
+docker run --rm -p 8501:8501 -p 8000:8000 taiwan-invoice-ocr-demo:paddle
+```
+
+這個 image 含有中國大陸的產品，不能用在政府專案的正式環境。
+
+### 容器的設定
+
+用 `-e` 設定環境變數，例如 `docker run -e PRELOAD_ENGINES=all …`。可用的變數見[環境變數](#環境變數)。
+
+- **記憶體**：建議給 Docker 至少 4 GB。只載入 EasyOCR、閒置時約佔 1 GB；加上 PaddleOCR 約 1.5 GB。
+- **image 的內容**：`.dockerignore` 用白名單，只放行程式碼與 requirements。發票樣本、快取、虛擬環境都不會被打包。
+- **速度**：容器裡比在 Mac 上直接執行慢很多。調整執行緒數（`OMP_NUM_THREADS`）沒有改善。
+
+  | 引擎 | Mac 直接執行 | 容器裡 |
+  |---|---|---|
+  | EasyOCR，小圖（411×783） | 約 4 秒 | 約 11～12 秒 |
+  | EasyOCR，手機照片 | 約 5～17 秒 | 約 20 秒 |
+  | PaddleOCR，每張 | 約 7 秒 | 約 22～40 秒 |
+  | Apple Vision，每張 | 約 0.5～1 秒 | 無法使用 |
+- **容器裡的 `/tmp`**：PyTorch 執行時會在 `/tmp` 建立自己的工作檔（`perf-*.map`、`torchinductor_root/`），內容是它的執行期資訊，不是圖片或辨識結果。
+
+## 對外開放（Cloudflare Tunnel）
+
+三個引擎都要能選，就得在 Mac 上直接啟動（`sh scripts/run_local.sh`），不能用 Docker。
+直接啟動的服務一樣可以用 `cloudflared` 把外面的請求導進來，因為 `cloudflared` 只是把流量轉給本機的埠，不在乎服務是不是跑在 Docker 裡。
+
+```bash
+brew install cloudflared
+
+# 終端機 1：啟動服務
+sh scripts/run_local.sh
+
+# 終端機 2：開通道。只開 Demo 網頁（8501）就夠了
+cloudflared tunnel --url http://localhost:8501
+```
+
+`cloudflared` 會印出一個 `https://隨機字串.trycloudflare.com` 的網址，把它給對方就能開 Demo 網頁。
+
+- **只需要開 8501。** 網頁是在伺服器這一端呼叫 API（`localhost:8000`），瀏覽器不會直接連 API。
+- 也要讓外面直接呼叫 REST API 的話，另開一條：`cloudflared tunnel --url http://localhost:8000`。
+- 這個組合**沒有實際測試過**（這台機器沒有安裝 `cloudflared`）。Streamlit 的頁面更新走 WebSocket，Cloudflare Tunnel 支援，一般可以直接用。
+
+開通道之前要知道的事：
+
+- **服務沒有認證。** 知道網址的人都能上傳圖片、使用辨識。臨時通道的網址是隨機的，但不是密碼。展示完就把 `cloudflared` 關掉（`Ctrl+C`），網址立刻失效。
+- **圖片會經過 Cloudflare 的網路**才到你的 Mac。展示時建議用不含敏感資料的發票。
+- 要長期開放、限制誰能進來，要改用有帳號的具名通道（named tunnel）加上 Cloudflare Access，這裡沒有設定。
+- Mac 休眠時服務會中斷，展示期間要讓它保持喚醒。
+
+## 時間的量測方式
+
+三種使用方式都會顯示兩種時間：
+
+| 時間 | 意思 | 指令列 | REST API | Demo 網頁 |
+|---|---|---|---|---|
+| 模型載入 | 把 OCR 模型讀進記憶體，一個行程只發生一次 | `[時間] 模型載入…` | 啟動 log；回應的 `timing.model_load_s`、`engine_model_load_s` | 側邊欄「引擎狀態」；結果下方「模型載入」 |
+| 辨識擷取 | 條碼掃描 + OCR + 規則，每張圖都會發生 | `[時間] 檔名：…合計 x 秒` | 回應的 `timing` | 結果下方「辨識擷取」與分項表 |
+
+- **Apple Vision 沒有模型檔要載入**，模型在作業系統裡。`invoice_extract.py` 與 REST API 量的「載入」是讓系統初始化的一次暖機辨識，通常不到 1 秒。
+- **電子發票的 QR Code 解得出來時不會用到 OCR**。如果模型還沒載入，那次請求也不會去載入，`model_load_s` 是 0。
+- **指令列每次執行都是新的行程**，所以每次都要載入模型。REST API 是常駐的，只在啟動時（或引擎第一次被用到時）載入。
+- 指令列另外有一行「套件載入」，是 Python 匯入影像處理套件的時間，跟 OCR 模型無關。
+- 新環境第一次執行會特別慢（Python 要先編譯套件），第二次起才是正常的時間。
+
+## 資料處理與暫存檔
+
+REST API 與指令列（沒加 `--cache` 時）的辨識流程：
+
+```
+上傳的檔案內容（bytes）
+  → 解碼成圖片物件（記憶體）
+  → 條碼掃描、OCR 引擎（同一個行程裡直接呼叫，傳的是記憶體裡的圖片物件）
+  → 裁切的發票號碼小圖（記憶體）→ 再 OCR
+  → 規則擷取 → JSON
+```
+
+- **不寫快取檔**：REST API 不使用 `.ocr_cache/`。
+- **不用暫存檔溝通**：三個 OCR 引擎都是在同一個行程裡以函式呼叫，沒有子行程，也沒有暫存檔。裁切的號碼小圖只存在記憶體。
+  Apple Vision 的介面要的是「圖檔內容」，所以交給它之前會把圖片編碼成 PNG，這一步也是在記憶體裡做的。
+- **上傳的檔案不落地**：FastAPI 預設會把超過 1 MB 的上傳檔寫到磁碟的暫存檔，這裡把門檻調到跟上傳上限相同，上限以內的檔案都留在記憶體。
+- 以上三點有自動化測試（`tests/test_no_files.py`）：把 Python 建立暫存檔、子行程的入口換成「一呼叫就失敗」，再跑一次完整辨識。
+
+**沒有驗證的部分**：這個測試攔截的是 Python 的 `tempfile`、`subprocess` 模組。
+OCR 套件（EasyOCR／PyTorch、PaddleOCR、Apple Vision）內部如果用 C/C++ 程式碼直接寫檔，這個測試抓不到。
+正式上線前如果要確認，需要用作業系統層級的工具（例如 macOS 的 `fs_usage`、Linux 的 `strace`）觀察實際的檔案寫入。
+
+已經觀察到的一個例子：在 Docker 容器裡，PyTorch 會在 `/tmp` 建立 `perf-*.map` 和 `torchinductor_root/`。
+這些是它的執行期資訊（不是圖片或辨識結果），但說明了「套件自己會不會寫檔」不在本專案的控制範圍內。
+
+另外，模型檔本身存在磁碟上（`~/.EasyOCR`、`~/.paddlex`），這是套件的模型，不是發票資料。
+
+## 準確率
+
+41 張樣本，每張 5 個欄位。研究集 21 張用來歸納規則，驗證集 20 張用來驗證。
+
+> 三聯式發票2 是範本（發票號碼 9 碼、統編 `88888888` 不符合檢查碼），不是真的發票，已從 `split.json` 移除，不列入計算。圖片和標註檔仍留在資料夾裡。
+
+有兩種算法：
+
+- **整張全對**：以張為單位，5 個欄位都對才算對。一個欄位錯，整張就算錯。
+- **欄位準確率**：以欄位為單位，一張圖算 5 個欄位。
+
+### 總表
+
+| 引擎 | 算法 | 研究集（21 張） | 驗證集（20 張） | 全部（41 張） |
+|---|---|---|---|---|
+| Apple Vision | 整張全對 | 12/21 = 57.1% | 11/20 = 55.0% | 23/41 = 56.1% |
+| | 欄位準確率 | 94/105 = 89.5% | 90/100 = 90.0% | 184/205 = 89.8% |
+| EasyOCR | 整張全對 | 4/21 = 19.0% | 5/20 = 25.0% | 9/41 = 22.0% |
+| | 欄位準確率 | 61/105 = 58.1% | 68/100 = 68.0% | 129/205 = 62.9% |
+| PaddleOCR（不合規，僅對照） | 整張全對 | 13/21 = 61.9% | 14/20 = 70.0% | 27/41 = 65.9% |
+| | 欄位準確率 | 97/105 = 92.4% | 94/100 = 94.0% | 191/205 = 93.2% |
+
+PaddleOCR 的數字是「大圖先縮到長邊 2000 像素再辨識」的結果（`PADDLE_MAX_SIDE=2000`，目前的預設）。
+不縮小時是 189/205，每張大圖的辨識時間約為 3.6 倍。
+
+### 各類型、各欄位（全部 41 張）
+
+每格是「答對的張數／該類型的張數」。這是研究集和驗證集合計的數字，包含用來歸納規則的樣本，所以偏樂觀。
+
+**Apple Vision**
+
+| 類型 | 整張全對 | 發票類型 | 發票號碼 | 期別 | 開立日期 | 賣方統編 |
+|---|---|---|---|---|---|---|
+| 三聯式發票 | 2/6 = 33% | 6/6 | 6/6 | 5/6 | 2/6 | 6/6 |
+| 二聯式發票 | 3/14 = 21% | 14/14 | 14/14 | 12/14 | 3/14 | 14/14 |
+| 收銀機統一發票 | 7/10 = 70% | 10/10 | 7/10 | 10/10 | 10/10 | 10/10 |
+| 電子計算機統一發票 | 2/2 = 100% | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 |
+| 電子發票 | 9/9 = 100% | 9/9 | 9/9 | 9/9 | 9/9 | 9/9 |
+| **合計** | **23/41 = 56%** | 41/41 | 38/41 | 38/41 | 26/41 | 41/41 |
+
+**EasyOCR**
+
+| 類型 | 整張全對 | 發票類型 | 發票號碼 | 期別 | 開立日期 | 賣方統編 |
+|---|---|---|---|---|---|---|
+| 三聯式發票 | 0/6 = 0% | 6/6 | 5/6 | 4/6 | 0/6 | 4/6 |
+| 二聯式發票 | 0/14 = 0% | 14/14 | 8/14 | 12/14 | 1/14 | 9/14 |
+| 收銀機統一發票 | 0/10 = 0% | 9/10 | 3/10 | 6/10 | 0/10 | 0/10 |
+| 電子計算機統一發票 | 0/2 = 0% | 1/2 | 1/2 | 0/2 | 0/2 | 1/2 |
+| 電子發票 | 9/9 = 100% | 9/9 | 9/9 | 9/9 | 9/9 | 9/9 |
+| **合計** | **9/41 = 22%** | 39/41 | 26/41 | 31/41 | 10/41 | 23/41 |
+
+**PaddleOCR（不合規，僅對照）**
+
+| 類型 | 整張全對 | 發票類型 | 發票號碼 | 期別 | 開立日期 | 賣方統編 |
+|---|---|---|---|---|---|---|
+| 三聯式發票 | 3/6 = 50% | 6/6 | 6/6 | 6/6 | 4/6 | 5/6 |
+| 二聯式發票 | 3/14 = 21% | 14/14 | 14/14 | 14/14 | 3/14 | 14/14 |
+| 收銀機統一發票 | 10/10 = 100% | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 |
+| 電子計算機統一發票 | 2/2 = 100% | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 |
+| 電子發票 | 9/9 = 100% | 9/9 | 9/9 | 9/9 | 9/9 | 9/9 |
+| **合計** | **27/41 = 66%** | 41/41 | 41/41 | 41/41 | 28/41 | 40/41 |
+
+### 怎麼讀這些數字
+
+- **手開發票（二聯式、三聯式）整張全對只有兩到五成，主要卡在開立日期。** 日期是手寫的，三個引擎都讀不好：二聯式的日期，Apple Vision 和 PaddleOCR 都只對 3/14。
+- **Apple Vision 在收銀機發票掉的 3 張都是發票號碼**，其餘欄位全對。
+- **EasyOCR 除了電子發票以外沒有一張全對**，而電子發票主要靠條碼。Docker 裡合規的引擎只有它。
+- **電子發票 9/9** 是條碼加上 OCR 補欄位的結果，三個引擎相同。
+- **電子計算機統一發票只有 2 張**，100% 沒有統計意義。
+- 樣本數很少，各類型的百分比變動一張就差很多，只能看趨勢。
+
+### 驗證集的分數有多公正
+
+驗證集是分兩批加入的，公正程度不同：
+
+| 驗證集的樣本 | 程式沒看過時的分數（欄位準確率） | 說明 |
+|---|---|---|
+| 第一批 15 張（當時含三聯式發票2，現在剩 14 張） | Apple 59/75 = 78.7%、EasyOCR 46/75 = 61.3%、PaddleOCR 66/75 = 88.0% | 規則凍結後第一次跑的分數，是含三聯式發票2 的 15 張算出來的。之後看著這批的錯誤補了規則（程式中標為「驗證後補」），所以總表的分數對這批偏樂觀。 |
+| 第二批 6 張（收銀機 9、10，電子發票 5、6、7、9） | Apple 30/30、EasyOCR 25/30、PaddleOCR 28/30 | 加入時規則沒有為它們調整過。之後 QR Code 的修補前處理、PaddleOCR 的縮圖設定是看著其中幾張調的。 |
+
+- 要得到新的公正分數，需要再用一批沒用過的發票來測。
+- 新加入的收銀機發票和電子發票來自少數幾家店、同一種拍攝方式，分數不代表各種店家和拍攝條件。
+
+### 速度（這台 Mac，僅供參考）
+
+全部 41 張、不使用快取：
+
+| 引擎 | 模型載入 | 辨識擷取 41 張 | 平均每張 |
+|---|---|---|---|
+| Apple Vision | 約 0.3 秒 | 約 18 秒 | 約 0.45 秒 |
+| EasyOCR | 約 3 秒 | 約 216 秒 | 約 5.3 秒 |
+| PaddleOCR（不合規，僅對照） | 約 3 秒 | 約 274 秒 | 約 6.7 秒 |
+
+- 手機原尺寸的照片（3024×4032）比截圖大小的圖慢很多；41 張裡有 13 張是這種大圖。
+- 套件更新後第一次載入 PaddleOCR 要下載新版模型，會多花幾十秒。
+
+## 樣本與標註
+
+```
+統一發票Samples/
+├── split.json                 # 研究集（train）與驗證集（test）的圖片清單
+├── 二聯式發票/
+│   ├── 二聯式發票1.jpg
+│   ├── 二聯式發票1.json       # 同名的標註答案
+│   └── …
+├── 三聯式發票/
+├── 收銀機統一發票/
+├── 電子計算機統一發票/
+└── 電子發票/
+```
+
+標註檔的格式：
+
+```json
+{
+  "invoiceType": "收銀機統一發票",
+  "invoiceNumber": "EF-74834078",
+  "invoicePeriod": "11510",
+  "invoiceDate": "2026-10-20",
+  "sellerBan": "14312721"
+}
+```
+
+新增樣本：
+
+1. 把圖片和同名的 `.json` 放進對應類型的資料夾。
+2. 把圖片路徑加到 `split.json` 的 `train` 或 `test` 清單（格式同清單裡既有的項目）。
+3. 同一張發票的不同照片要放在同一邊，避免驗證集的分數失真。
+
+樣本資料夾裡是真實的發票。它有納入版本控制，但不會被打包進 Docker image。
+
+## 測試
+
+```bash
+pip install -r requirements-dev.txt
+pytest tests/ -v
+```
+
+| 檔案 | 內容 |
+|---|---|
+| `tests/test_api.py` | 3 個端點、各種接受的圖片格式、各種錯誤情境、模型只載入一次 |
+| `tests/test_no_files.py` | 辨識流程不寫快取、不建立暫存檔、不啟動子行程、上傳檔不落地 |
+
+測試用的圖片是程式當場畫出來的，不需要樣本資料夾。測試會使用這台機器的預設引擎。
+
+## 專案結構
+
+```
+taiwan_invoice_ocr/
+├── invoice_extract.py          # 發票欄位擷取：規則 + 指令列（extract / eval / dump）
+├── engines.py                  # 三個 OCR 引擎與條碼掃描的統一介面（模型只載入一次）
+├── apple_ocr.py                # Apple Vision 文字辨識（可單獨執行）
+├── ocr.py                      # EasyOCR 文字辨識（可單獨執行）
+├── paddle_ocr.py               # PaddleOCR 文字辨識（可單獨執行；不合規，僅對照）
+├── scan_barcode.py             # 一維條碼與 QR Code 掃描（可單獨執行）
+├── text_order.py               # OCR 結果的排序與分行（供其他程式匯入）
+├── paddle_vl.py                # PaddleOCR-VL 文件解析（與發票擷取無關）
+├── app/                        # REST API
+│   ├── main.py                 # FastAPI 入口 + lifespan（預先載入模型）+ 錯誤處理
+│   ├── routers/invoice.py      # endpoints
+│   ├── services/ocr_service.py # 選引擎、檢查上傳檔、呼叫 invoice_extract
+│   ├── schemas/invoice.py      # 回應的資料結構
+│   └── core/
+│       ├── config.py           # 設定（環境變數）
+│       ├── logging_config.py   # Logging 設定（JSON、寫檔、換檔）
+│       └── middleware.py       # Request logging
+├── ui/streamlit_app.py         # Demo 網頁（REST API 的用戶端）
+├── scripts/
+│   ├── download_models.py      # 預先下載模型（Docker build 時執行）
+│   ├── start_demo.sh           # Demo image 的啟動指令（API + 網頁）
+│   ├── setup_mac.sh            # 在 Mac 上建立環境（.venv、套件、模型）
+│   └── run_local.sh            # 本機同時啟動 API + 網頁
+├── tests/
+├── Dockerfile                  # 兩個 target：api、demo
+├── docker-compose.yml
+├── requirements*.txt
+└── 統一發票Samples/             # 樣本與標註（不進 Docker image）
+```
+
+程式之間的關係：
+
+```
+指令列 invoice_extract.py ─┐
+REST API app/ ─────────────┴→ invoice_extract.extract_image() → engines.py → apple_ocr / ocr / paddle_ocr / scan_barcode
+Demo 網頁 ui/ ─HTTP→ REST API
+```
+
+## 環境變數
+
+REST API：
+
+| 變數 | 說明 | 預設值 |
+|---|---|---|
+| `DEFAULT_ENGINE` | 請求沒指定引擎時用哪一個。`auto` 是依序挑第一個可用的：apple → easyocr → paddle | `auto` |
+| `PRELOAD_ENGINES` | 啟動時預先載入模型的引擎。`default`（預設引擎）、`all`（全部可用的）、逗號分隔的清單，或留空（都不預先載入） | `default`；用 `run_local.sh`、Demo image、docker compose 啟動時是 `all` |
+| `MAX_UPLOAD_MB` | 上傳檔案的大小上限（MB） | `20` |
+| `LOG_LEVEL` | Log 等級 | `info` |
+| `LOG_DIR` | Log 檔的資料夾 | `./logs`（Docker 裡是 `/app/logs`） |
+| `LOG_TO_FILE` | 是否寫 log 檔。`false` 只輸出到終端機 | `true` |
+| `PADDLE_MAX_SIDE` | 交給 PaddleOCR 前，圖片長邊超過這個像素數就先縮小。`0` 是不縮小 | `2000` |
+| `PORT` | API 的埠（Docker 與啟動腳本使用） | `8000` |
+| `WORKERS` | uvicorn 的 worker 數（只有 API image 使用）。每個 worker 各自載入一份模型 | `1` |
+
+Demo 網頁：
+
+| 變數 | 說明 | 預設值 |
+|---|---|---|
+| `API_URL` | REST API 的位址 | `http://localhost:8000` |
+| `UI_PORT` | 網頁的埠（Docker 與啟動腳本使用） | `8501` |
+
+## 已知限制
+
+- **手寫的開立日期讀不好。** 手開發票（二聯式、三聯式）的失分幾乎都在這個欄位，三個引擎都一樣。
+- **樣本數很少**，而且新加的收銀機發票和電子發票來自少數幾家店、同一種拍攝方式，分數不代表各種店家和拍攝條件。
+- **Docker 裡合規的引擎只有 EasyOCR**，它的準確率明顯低於 Apple Vision。正式環境如果要用 Docker 又要有接近 Apple Vision 的準確率，需要另外找合規的引擎。
+- **收銀機發票的墨水會褪色**，放了兩三個月的發票，點陣字可能整行漏讀。
+- **電子發票的 QR Code 常因紙張彎曲或列印瑕疵解不出來。** 程式會修補後重試，仍然失敗就改用 OCR。拍照時把發票壓平、正對鏡頭，成功率最高。
+- **同一個引擎一次只跑一個請求**，同時進來的請求會排隊。這是為了安全（OCR 套件的模型物件不保證能多執行緒同時使用），沒有做過壓力測試。
+- **API 沒有認證機制。** 對外開放前需要自行加上（例如放在 API Gateway 後面）。

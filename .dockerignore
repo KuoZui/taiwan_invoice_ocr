@@ -1,0 +1,10 @@
+# 用白名單：先排除全部，再放行 image 需要的檔案。
+# 這樣發票樣本、快取、虛擬環境都不可能被打包進 image。
+*
+!requirements*.txt
+!*.py
+!app/
+!ui/
+!scripts/
+**/__pycache__
+**/*.pyc

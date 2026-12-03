@@ -1,0 +1,4 @@
+# Streamlit Demo 網頁（只是 REST API 的用戶端）
+streamlit>=1.40.0
+requests>=2.32.0
+pillow>=11.0

@@ -1,0 +1,9 @@
+# 核心：條碼掃描、EasyOCR、Apple Vision（合規可用的引擎）
+# Python 3.13
+easyocr>=1.7.2
+zxing-cpp>=3.0
+pillow>=11.0
+numpy>=2.0
+opencv-python-headless>=4.10
+# Apple Vision 只能在 macOS 上使用；在 Linux / Docker 裡不會安裝
+pyobjc-framework-Vision>=11.0; sys_platform == 'darwin'

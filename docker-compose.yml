@@ -1,0 +1,45 @@
+# docker compose up --build            → Demo（API + 網頁）
+# docker compose --profile api up --build api   → 只有 REST API
+#
+# 要加入 PaddleOCR（不合規，僅對照）：WITH_PADDLE=1 docker compose up --build
+services:
+  demo:
+    build:
+      context: .
+      target: demo
+      args:
+        WITH_PADDLE: ${WITH_PADDLE:-0}
+    image: taiwan-invoice-ocr-demo
+    ports:
+      - "8501:8501"   # Demo 網頁
+      - "8000:8000"   # REST API
+    environment:
+      # 啟動時預先載入的引擎：default（預設引擎）、all（全部）或逗號分隔的清單
+      - PRELOAD_ENGINES=${PRELOAD_ENGINES:-all}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+    volumes:
+      - ./logs:/app/logs   # log 檔留在主機的 logs/ 資料夾
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+
+  api:
+    profiles: ["api"]
+    build:
+      context: .
+      target: api
+      args:
+        WITH_PADDLE: ${WITH_PADDLE:-0}
+    image: taiwan-invoice-ocr-api
+    ports:
+      - "8000:8000"
+    environment:
+      - PRELOAD_ENGINES=${PRELOAD_ENGINES:-all}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+    volumes:
+      - ./logs:/app/logs   # log 檔留在主機的 logs/ 資料夾
+    deploy:
+      resources:
+        limits:
+          memory: 4G

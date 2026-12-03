@@ -1,0 +1,39 @@
+# 注意：.gitignore 的註解只能自己佔一行，不能寫在規則後面。
+
+# ── Python ──
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# ── 執行時產生的資料 ──
+# --cache 的 OCR 快取（含發票上的文字）
+.ocr_cache/
+# REST API 的 log 檔
+logs/
+# 各 OCR 程式 --annotate、paddle_vl.py 的輸出
+out/
+
+# ── 發票圖片 ──
+# 統一發票Samples/（樣本與標註）有納入版本控制，eval 指令與 README 的準確率才能重現。
+# 專案根目錄這張是早期測試用的零散圖片，不放。
+二聯發票.png
+
+# ── 測試用的圖與輸出 ──
+# 只保留兩張程式畫出來的測試圖，其餘（含真實發票的裁切圖、辨識結果）不放
+samples/*
+!samples/test.png
+!samples/barcode.png
+
+# ── 環境設定與機密 ──
+.env
+.env.*
+
+# ── Docker image 匯出檔 ──
+*.tar
+*.tar.gz
+
+# ── 作業系統與編輯器 ──
+.DS_Store
+.idea/
+.vscode/
