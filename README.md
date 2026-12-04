@@ -29,6 +29,7 @@
 - [專案結構](#專案結構)
 - [環境變數](#環境變數)
 - [已知限制](#已知限制)
+- [授權](#授權)
 
 ## 功能概要
 
@@ -875,3 +876,16 @@ Demo 網頁：
 - **電子發票的 QR Code 常因紙張彎曲或列印瑕疵解不出來。** 程式會修補後重試，仍然失敗就改用 OCR。拍照時把發票壓平、正對鏡頭，成功率最高。
 - **同一個引擎一次只跑一個請求**，同時進來的請求會排隊。這是為了安全（OCR 套件的模型物件不保證能多執行緒同時使用），沒有做過壓力測試。
 - **API 沒有認證機制。** 對外開放前需要自行加上（例如放在 API Gateway 後面）。
+
+## 授權
+
+程式碼以 [MIT License](LICENSE) 授權。
+
+- **授權只涵蓋程式碼與文件。** `統一發票Samples/` 裡的發票圖片與標註是測試資料，上面的版面、店家資料、交易內容不屬於本專案，**不在 MIT 授權的範圍內**，僅供測試與重現準確率使用。
+- **第三方套件各有自己的授權**，本專案沒有包含它們的原始碼，安裝時由 pip 取得：
+  - Apache 2.0：EasyOCR、zxing-cpp、OpenCV、Streamlit、requests、python-multipart、PaddleOCR／PaddlePaddle（選用）
+  - MIT：FastAPI、pydantic、pyobjc
+  - BSD：PyTorch、NumPy、uvicorn
+  - MIT-CMU：Pillow
+- 散布 Docker image 時，image 裡含有上述套件，須保留它們各自的授權聲明（pip 安裝時已隨套件放在 image 裡）。
+- 上面的套件授權是整理時的認知，正式發布前請以各套件目前版本的授權檔為準（可用 `pip-licenses` 檢查）。
