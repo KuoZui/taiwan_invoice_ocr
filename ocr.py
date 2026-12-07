@@ -55,9 +55,25 @@ def load_reader(langs=("ch_tra", "en"), gpu: bool = False):
 
 
 def recognize(img, reader, paragraph: bool = False, min_conf: float = 0.0) -> list[dict]:
-    """辨識一張圖（BGR numpy 陣列），回傳 [{"text", "confidence", "box"}, …]。資料全程在記憶體。"""
+    """辨識一張圖（BGR numpy 陣列），回傳 [{"text", "confidence", "box"}, …]。資料全程在記憶體。
+
+    不直接呼叫 reader.readtext(img)，而是分成「找文字位置」「認字」兩步，各給它正確的圖：
+        - 找位置的模型是用 RGB 順序的彩色圖訓練的 → 給 RGB
+        - 認字的模型吃灰階圖 → 由 BGR 正確換算成灰階
+    原因：readtext 收到像素陣列時，會把陣列原封不動（BGR）交給找位置的模型，等於紅藍互換；
+    只有給「檔案路徑」時它才會自己讀成 RGB。分兩步呼叫，結果才會跟給檔案路徑一致，又不必寫暫存檔。
+    兩個函式的其他參數都用預設值，跟 readtext 的預設值相同。
+    """
+    import cv2
+
+    rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    grey = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    # reformat=False：圖已經是它要的格式，不要再讓它自己猜一次
+    horizontal, free = reader.detect(rgb, reformat=False)
+    items = reader.recognize(grey, horizontal[0], free[0], paragraph=paragraph, reformat=False)
+
     results = []
-    for item in reader.readtext(img, paragraph=paragraph):
+    for item in items:
         # paragraph=True 時只回傳 (box, text)，沒有信心值
         box, text = item[0], item[1]
         conf = float(item[2]) if len(item) > 2 else None
