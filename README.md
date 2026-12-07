@@ -1,6 +1,8 @@
 # 台灣統一發票 OCR 欄位擷取（taiwan_invoice_ocr）
 
-從發票圖片擷取 5 個欄位：發票類型、發票號碼、期別、開立日期、賣方統一編號。
+從發票圖片或 PDF 擷取 5 個欄位：發票類型、發票號碼、期別、開立日期、賣方統一編號。
+
+> **一個檔案只辨識一張發票，而且只看第 1 頁。** 多頁的 PDF、GIF 動畫、多頁 TIFF，第 2 頁以後不會被辨識。詳見[多頁的檔案](#多頁的檔案只辨識第-1-頁)。
 
 提供三種使用方式，底層是同一套程式：
 
@@ -69,8 +71,28 @@
 
 條碼的內容有檢查碼保護，OCR 讀的文字沒有，所以 `barcode` 的可信度最高。下游可以用 `source` 決定哪些要人工覆核。
 
-**接受的圖片格式**：`png`、`jpg`、`jpeg`、`bmp`、`tif`、`tiff`、`webp`。不接受 PDF、HEIC、GIF。
-檢查的是檔案內容而不是副檔名，把 GIF 改名成 `.png` 一樣會被拒絕。
+**接受的檔案格式**：`png`、`jpg`、`jpeg`、`bmp`、`tif`、`tiff`、`webp`、`gif`、`pdf`。不接受 HEIC。
+檢查的是檔案內容而不是副檔名，把不接受的格式改名成 `.png` 一樣會被拒絕。
+
+- **PDF**：用 pypdfium2 把頁面畫成 300 DPI 的圖再辨識（長邊最多 4000 像素），全程在記憶體。有密碼保護的 PDF 讀不了。
+- **GIF** 最多只有 256 色，照片存成 GIF 會失真，辨識結果可能比原圖差。能拿到原始的 JPEG／PNG 就用原始檔。
+- 透明背景的圖（PNG、GIF）會先鋪上白底。
+
+### 多頁的檔案只辨識第 1 頁
+
+PDF、GIF 動畫、TIFF 這三種格式一個檔案可以有很多頁。**程式只辨識第 1 頁，第 2 頁以後完全不處理**：不掃條碼、不做 OCR，也不會出現在結果裡。
+
+- 回傳的永遠是一筆結果（一張發票的 5 個欄位），不會每頁各回一筆。
+- 第 1 頁不是發票（例如封面、空白頁）時，欄位會是空的，即使後面的頁有發票。
+- 一個檔案有多張發票時，請先拆成一頁一個檔案，分開送。
+
+為了不讓後面的頁被默默略過，三種使用方式都會回報總頁數：
+
+| 方式 | 多頁時的表現 |
+|---|---|
+| 指令列 | 在 stderr 印 `[警告] 檔名：共 N 頁，只辨識第 1 頁`，結果照常輸出 |
+| REST API | 回應的 `pages` 是總頁數（一般圖片是 1）。**`pages` 大於 1 就表示有頁面沒被辨識**，HTTP 狀態仍是 200 |
+| Demo 網頁 | 圖片下方標示「第 1 頁，共 N 頁」，結果上方顯示提醒 |
 
 ## OCR 引擎與合規
 
@@ -125,9 +147,9 @@ pip install -r requirements-paddle.txt   # PaddleOCR（選用，不合規，僅�
 
 | 檔案 | 內容 |
 |---|---|
-| `requirements.txt` | easyocr、zxing-cpp、pillow、numpy、opencv；macOS 上另外安裝 pyobjc-framework-Vision |
+| `requirements.txt` | easyocr、zxing-cpp、pillow、pypdfium2、numpy、opencv；macOS 上另外安裝 pyobjc-framework-Vision |
 | `requirements-api.txt` | fastapi、uvicorn、python-multipart、pydantic-settings |
-| `requirements-ui.txt` | streamlit、requests |
+| `requirements-ui.txt` | streamlit、requests、pillow、pypdfium2（預覽上傳的 PDF） |
 | `requirements-paddle.txt` | paddlepaddle、paddleocr |
 | `requirements-dev.txt` | pytest、httpx |
 
@@ -328,7 +350,7 @@ curl http://localhost:8000/api/v1/engines
       "model_load_s": null
     }
   ],
-  "accepted_formats": ["bmp", "jpeg", "jpg", "png", "tif", "tiff", "webp"],
+  "accepted_formats": ["bmp", "gif", "jpeg", "jpg", "pdf", "png", "tif", "tiff", "webp"],
   "max_upload_mb": 20
 }
 ```
@@ -339,7 +361,7 @@ curl http://localhost:8000/api/v1/engines
 
 | 欄位 | 必填 | 說明 |
 |---|---|---|
-| `file` | 是 | 發票圖片。接受 png、jpg、jpeg、bmp、tif、tiff、webp，上限 20 MB |
+| `file` | 是 | 發票圖片或 PDF。接受 png、jpg、jpeg、bmp、tif、tiff、webp、gif、pdf，上限 20 MB。多頁的檔案只辨識第 1 頁 |
 | `engine` | 否 | `apple`、`easyocr`、`paddle`。不填就用預設引擎 |
 
 ```bash
@@ -350,6 +372,7 @@ curl -F "file=@發票.jpg" -F "engine=apple" http://localhost:8000/api/v1/invoic
 {
   "filename": "發票.jpg",
   "engine": "apple",
+  "pages": 1,
   "result": {
     "invoiceType": "收銀機統一發票",
     "invoiceNumber": "QD-18948547",
@@ -372,6 +395,7 @@ curl -F "file=@發票.jpg" -F "engine=apple" http://localhost:8000/api/v1/invoic
 
 | 欄位 | 說明 |
 |---|---|
+| `pages` | 檔案的總頁數。一般圖片是 1。**大於 1 時（多頁 PDF、GIF 動畫、多頁 TIFF）只有第 1 頁被辨識**，`result` 是第 1 頁的結果，其他頁沒有處理。呼叫端應該檢查這個值，見[多頁的檔案](#多頁的檔案只辨識第-1-頁) |
 | `result` | 發票欄位，格式與指令列的輸出相同 |
 | `timing.model_load_s` | **這次請求**花在載入模型的時間。模型已載入就是 0 |
 | `timing.barcode_s` | 條碼掃描 |
@@ -403,7 +427,7 @@ print(resp.json()["result"])
 | 情境 | HTTP Status | `code` |
 |---|---|---|
 | 沒有附檔案、檔案是空的、引擎代號不存在 | 422 | `INVALID_INPUT` |
-| 檔案不是接受的圖片格式 | 415 | `UNSUPPORTED_FORMAT` |
+| 檔案不是接受的格式，或 PDF 損壞／有密碼 | 415 | `UNSUPPORTED_FORMAT` |
 | 檔案超過大小上限 | 413 | `FILE_TOO_LARGE` |
 | 指定的引擎在這台機器上不能用（例如 Docker 裡指定 `apple`） | 400 | `ENGINE_UNAVAILABLE` |
 | 沒有任何可用的引擎，或模型載入失敗 | 503 | `NO_ENGINE`／`MODEL_NOT_READY` |
@@ -453,7 +477,7 @@ sh scripts/run_local.sh
 打開 http://localhost:8501 。
 
 - **選擇引擎**：左側選單列出這台機器上可用的引擎。不合規的引擎會標示出來。
-- **上傳圖片**：只能選接受的格式（png、jpg、jpeg、bmp、tif、tiff、webp），頁面上有說明；一次一張，上限 20 MB。
+- **上傳檔案**：只能選接受的格式（png、jpg、jpeg、bmp、tif、tiff、webp、gif、pdf），頁面上有說明；一次一個檔案，上限 20 MB。多頁的 PDF 只辨識並顯示第 1 頁，頁面會提醒。
 - **顯示內容**：左邊是上傳的圖片，右邊是擷取結果的 JSON（可下載）、資料來源，以及模型載入與辨識擷取花的時間。
 - **引擎狀態**：側邊欄顯示每個引擎的模型載入了沒、載入花了多久。
 
@@ -797,7 +821,7 @@ pytest tests/ -v
 
 | 檔案 | 內容 |
 |---|---|
-| `tests/test_api.py` | 3 個端點、各種接受的圖片格式、各種錯誤情境、模型只載入一次 |
+| `tests/test_api.py` | 3 個端點、各種接受的檔案格式（含 PDF、GIF）、多頁檔案只取第 1 頁、各種錯誤情境、模型只載入一次 |
 | `tests/test_no_files.py` | 辨識流程不寫快取、不建立暫存檔、不啟動子行程、上傳檔不落地 |
 
 測試用的圖片是程式當場畫出來的，不需要樣本資料夾。測試會使用這台機器的預設引擎。
@@ -869,6 +893,7 @@ Demo 網頁：
 
 ## 已知限制
 
+- **多頁的檔案只辨識第 1 頁。** 多頁 PDF、GIF 動畫、多頁 TIFF 的第 2 頁以後不會被處理；API 用 `pages` 回報總頁數，但不會回傳其他頁的結果。
 - **手寫的開立日期讀不好。** 手開發票（二聯式、三聯式）的失分幾乎都在這個欄位，三個引擎都一樣。
 - **樣本數很少**，而且新加的收銀機發票和電子發票來自少數幾家店、同一種拍攝方式，分數不代表各種店家和拍攝條件。
 - **Docker 裡合規的引擎只有 EasyOCR**，它的準確率明顯低於 Apple Vision。正式環境如果要用 Docker 又要有接近 Apple Vision 的準確率，需要另外找合規的引擎。
@@ -885,7 +910,7 @@ Demo 網頁：
 - **第三方套件各有自己的授權**，本專案沒有包含它們的原始碼，安裝時由 pip 取得：
   - Apache 2.0：EasyOCR、zxing-cpp、OpenCV、Streamlit、requests、python-multipart、PaddleOCR／PaddlePaddle（選用）
   - MIT：FastAPI、pydantic、pyobjc
-  - BSD：PyTorch、NumPy、uvicorn
+  - BSD：PyTorch、NumPy、uvicorn、pypdfium2（BSD-3／Apache 2.0；底層的 PDFium 是 Google 的專案）
   - MIT-CMU：Pillow
 - 散布 Docker image 時，image 裡含有上述套件，須保留它們各自的授權聲明（pip 安裝時已隨套件放在 image 裡）。
 - 上面的套件授權是整理時的認知，正式發布前請以各套件目前版本的授權檔為準（可用 `pip-licenses` 檢查）。

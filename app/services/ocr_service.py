@@ -3,7 +3,7 @@
 
 實際的辨識與規則都在專案根目錄的 invoice_extract.py、engines.py，這裡只負責：
   1. 決定要用哪個引擎
-  2. 檢查並解碼上傳的圖片
+  2. 檢查並解碼上傳的檔案（圖片，或 PDF 的第一頁）
   3. 呼叫 invoice_extract.extract_image()
 
 資料全程在記憶體：上傳的 bytes → PIL.Image → 引擎 → 結果。
@@ -63,8 +63,11 @@ def preload() -> dict[str, float]:
     return loaded
 
 
-def recognize(data: bytes, engine: str | None) -> tuple[str, dict, dict]:
-    """辨識一張上傳的發票圖片。回傳 (實際使用的引擎, 欄位, 時間)。"""
+def recognize(data: bytes, engine: str | None) -> tuple[str, dict, dict, int]:
+    """辨識一張上傳的發票（圖片或 PDF）。回傳 (實際使用的引擎, 欄位, 時間, 檔案的總頁數)。
+
+    PDF、GIF 動畫、多頁 TIFF 只辨識第一頁。
+    """
     name = engine or default_engine()
     if not name:
         raise ServiceError(503, "NO_ENGINE", "這台機器上沒有任何可用的 OCR 引擎")
@@ -85,4 +88,4 @@ def recognize(data: bytes, engine: str | None) -> tuple[str, dict, dict]:
                            f"{e}。接受的副檔名：{', '.join(ACCEPTED_EXTS)}") from None
 
     fields, timing = invoice_extract.extract_image(img, name)
-    return name, fields, timing
+    return name, fields, timing, img.info["pages"]

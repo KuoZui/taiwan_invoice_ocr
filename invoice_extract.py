@@ -75,6 +75,7 @@ import io
 import json
 import re
 import sys
+import threading
 import time
 import unicodedata
 from datetime import date
@@ -85,13 +86,20 @@ from text_order import group_lines  # 把文字框依座標分成「行」（由
 
 HERE = Path(__file__).resolve().parent
 CACHE_DIR = HERE / ".ocr_cache"
-# 接受的圖片格式。副檔名用來在資料夾裡找圖；IMAGE_FORMATS 是 Pillow 回報的格式名稱，
+# 接受的檔案格式。副檔名用來在資料夾裡找圖；IMAGE_FORMATS 是 Pillow 回報的格式名稱，
 # 用來檢查「檔案內容」真的是這些格式（REST API 收到的上傳檔不能只看副檔名）。
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+# PDF 不是 Pillow 讀的：看檔頭的 %PDF- 判斷，用 pypdfium2 把第一頁畫成圖。
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".gif", ".pdf"}
 # MPO 是 JPEG 的變體（一個檔案裡有多張圖）：手機、相機拍的 .jpg 常常是這種，Pillow 會回報成 MPO。
-IMAGE_FORMATS = {"PNG", "JPEG", "MPO", "BMP", "TIFF", "WEBP"}
+IMAGE_FORMATS = {"PNG", "JPEG", "MPO", "BMP", "TIFF", "WEBP", "GIF"}
 # 顯示給人看的格式名稱（MPO 併入 JPEG，一般人不認得這個名稱）
-IMAGE_FORMAT_NAMES = "JPEG、PNG、BMP、TIFF、WEBP"
+IMAGE_FORMAT_NAMES = "JPEG、PNG、BMP、TIFF、WEBP、GIF、PDF"
+# PDF 畫成圖的解析度。300 DPI 的 A4 是 2480×3508 像素，跟手機照片差不多大。
+PDF_DPI = 300
+# PDF 畫成圖後長邊的上限（像素）：頁面尺寸很大的 PDF（海報、工程圖）不會畫出一張吃光記憶體的圖
+PDF_MAX_SIDE = 4000
+# PDFium（pypdfium2 底層的函式庫）不能多個執行緒同時使用，REST API 是多執行緒的，所以用鎖排隊
+_PDF_LOCK = threading.Lock()
 FIELDS = ["invoiceType", "invoiceNumber", "invoicePeriod", "invoiceDate", "sellerBan"]
 OCR_ENGINES = list(engines.ENGINES)  # ["apple", "easyocr", "paddle"]
 
@@ -106,22 +114,81 @@ USE_CACHE = False
 
 # ================================================================ 1. OCR 呼叫與快取
 
+def is_pdf(data: bytes) -> bool:
+    """檔案內容是不是 PDF。規格允許 %PDF- 前面有少量其他內容，所以看前 1024 個位元組。"""
+    return b"%PDF-" in data[:1024]
+
+
+def _render_pdf(data: bytes):
+    """把 PDF 的第一頁畫成 PIL.Image，回傳 (圖, 總頁數)。全程在記憶體，不寫檔。"""
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:
+        raise ValueError("要讀 PDF 需要安裝 pypdfium2（pip install pypdfium2）") from None
+
+    with _PDF_LOCK:
+        try:
+            pdf = pdfium.PdfDocument(data)
+        except pdfium.PdfiumError:
+            raise ValueError("無法讀取的 PDF（檔案損壞，或有密碼保護）") from None
+        try:
+            pages = len(pdf)
+            if pages == 0:
+                raise ValueError("這個 PDF 沒有任何頁面")
+            page = pdf[0]
+            width, height = page.get_size()  # 單位是點（1/72 英吋）
+            scale = min(PDF_DPI / 72, PDF_MAX_SIDE / max(width, height))
+            # render 會依頁面的旋轉設定轉正
+            img = page.render(scale=scale).to_pil()
+            page.close()
+            return img, pages
+        except pdfium.PdfiumError:
+            raise ValueError("無法讀取的 PDF（第一頁畫不出來）") from None
+        finally:
+            pdf.close()
+
+
+def _to_rgb(img):
+    """轉成 RGB。有透明度的圖先鋪上白底（直接轉的話透明的地方常會變成黑色，字就看不到了）。"""
+    from PIL import Image
+
+    if img.mode in ("RGBA", "LA") or "transparency" in img.info:
+        rgba = img.convert("RGBA")
+        white = Image.new("RGB", rgba.size, "white")
+        white.paste(rgba, mask=rgba.getchannel("A"))
+        return white
+    return img.convert("RGB")
+
+
 def load_image(source) -> "Image.Image":
-    """把圖片讀成 PIL.Image（RGB）。source 可以是檔案路徑，或圖檔內容的 bytes（例如上傳的檔案）。
+    """把檔案讀成 PIL.Image（RGB）。source 可以是檔案路徑，或檔案內容的 bytes（例如上傳的檔案）。
 
     - 依 EXIF 資訊轉正：手機照片常常是「橫的像素 + 一個旋轉標記」，不轉正的話座標會對不上。
+    - PDF、GIF 動畫、多頁 TIFF 只取第一頁；總頁數記在回傳圖片的 info["pages"]，
+      呼叫端可以用它提醒使用者「後面的頁沒有辨識」。
     - 檔案內容不是接受的格式時丟出 ValueError。
     """
     from PIL import Image, ImageOps, UnidentifiedImageError
 
-    try:
-        img = Image.open(io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source)
-        fmt = img.format
-        if fmt not in IMAGE_FORMATS:
-            raise ValueError(f"不支援的圖片格式：{fmt}（只接受 {IMAGE_FORMAT_NAMES}）")
-        return ImageOps.exif_transpose(img).convert("RGB")
-    except UnidentifiedImageError:
-        raise ValueError(f"無法辨識的圖片檔（只接受 {IMAGE_FORMAT_NAMES}）") from None
+    data = bytes(source) if isinstance(source, (bytes, bytearray)) else Path(source).read_bytes()
+    if is_pdf(data):
+        img, pages = _render_pdf(data)
+    else:
+        try:
+            src = Image.open(io.BytesIO(data))
+            fmt = src.format
+            if fmt not in IMAGE_FORMATS:
+                raise ValueError(f"不支援的檔案格式：{fmt}（只接受 {IMAGE_FORMAT_NAMES}）")
+            # MPO 的其他張是縮圖之類的附屬圖，不算頁數
+            pages = getattr(src, "n_frames", 1) if fmt in ("GIF", "TIFF") else 1
+            img = ImageOps.exif_transpose(src)
+        except UnidentifiedImageError:
+            raise ValueError(f"無法辨識的檔案（只接受 {IMAGE_FORMAT_NAMES}）") from None
+        except OSError as e:  # 檔頭看起來對、內容卻壞掉或被截斷
+            raise ValueError(f"檔案損壞，讀不出來（{e}）") from None
+    img = _to_rgb(img)
+    img.info = {"pages": pages}
+    return img
 
 
 def image_key(img) -> str:
@@ -983,7 +1050,10 @@ def extract_files(images: list[Path], engine: str, verbose: bool = True) -> dict
     print(f"[時間] 套件載入：{engines.warm_up():.2f} 秒", file=sys.stderr)
     for path in images:
         try:
-            fields, timing = extract_image(load_image(path), engine)
+            img = load_image(path)
+            if img.info["pages"] > 1:
+                print(f"[警告] {path}：共 {img.info['pages']} 頁，只辨識第 1 頁", file=sys.stderr)
+            fields, timing = extract_image(img, engine)
         except ValueError as e:  # 圖片讀不了：這張輸出空白欄位，其他圖繼續
             print(f"[錯誤] {path}：{e}", file=sys.stderr)
             fields = {**{f: "" for f in FIELDS}, "source": "error"}

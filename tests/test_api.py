@@ -41,6 +41,16 @@ def make_image(fmt: str = "PNG") -> bytes:
     return buf.getvalue()
 
 
+def make_multipage(fmt: str, pages: int = 3) -> bytes:
+    """多頁的 PDF／GIF 動畫／多頁 TIFF：第 1 頁有字，其他頁沒有字。"""
+    first = Image.open(io.BytesIO(make_image("PNG")))
+    # 每頁顏色略有不同：Pillow 存 GIF 時會把內容完全相同的連續畫面併成一格
+    others = [Image.new("RGB", first.size, (255 - i, 255, 255)) for i in range(1, pages)]
+    buf = io.BytesIO()
+    first.save(buf, format=fmt, save_all=True, append_images=others)
+    return buf.getvalue()
+
+
 FIELDS = {"invoiceType", "invoiceNumber", "invoicePeriod", "invoiceDate", "sellerBan", "source"}
 
 
@@ -56,7 +66,7 @@ class TestEngines:
         data = client.get("/api/v1/engines").json()
         assert [e["name"] for e in data["engines"]] == ["apple", "easyocr", "paddle"]
         assert data["default_engine"] in {e["name"] for e in data["engines"] if e["available"]}
-        assert "jpg" in data["accepted_formats"] and "png" in data["accepted_formats"]
+        assert {"jpg", "png", "gif", "pdf"} <= set(data["accepted_formats"])
 
     def test_paddle_marked_non_compliant(self, client):
         engines = {e["name"]: e for e in client.get("/api/v1/engines").json()["engines"]}
@@ -91,11 +101,29 @@ class TestInvoiceOcr:
         assert data["timing"]["model_load_s"] == 0
         assert data["engine_model_load_s"] is not None    # 仍然查得到當初載入花了多久
 
-    @pytest.mark.parametrize("fmt", ["PNG", "JPEG", "MPO", "BMP", "TIFF", "WEBP"])
+    @pytest.mark.parametrize("fmt", ["PNG", "JPEG", "MPO", "BMP", "TIFF", "WEBP", "GIF", "PDF"])
     def test_accepted_formats(self, client, engine, fmt):
         resp = client.post("/api/v1/invoice-ocr", files={"file": (f"a.{fmt.lower()}", make_image(fmt))},
                            data={"engine": engine})
         assert resp.status_code == 200
+        assert resp.json()["pages"] == 1
+        assert resp.json()["result"]["source"] == "ocr"
+
+    @pytest.mark.parametrize("fmt", ["PDF", "GIF", "TIFF"])
+    def test_multipage_uses_first_page(self, client, engine, fmt):
+        """多頁的檔案只辨識第 1 頁，回應的 pages 是總頁數。"""
+        resp = client.post("/api/v1/invoice-ocr", files={"file": (f"a.{fmt.lower()}", make_multipage(fmt, 3))},
+                           data={"engine": engine})
+        assert resp.status_code == 200
+        assert resp.json()["pages"] == 3
+
+    def test_transparent_png_gets_white_background(self):
+        """透明背景的圖要鋪白底：直接轉 RGB 的話背景會變黑，黑字就看不到了。"""
+        import invoice_extract
+
+        buf = io.BytesIO()
+        Image.new("RGBA", (10, 10), (0, 0, 0, 0)).save(buf, format="PNG")
+        assert invoice_extract.load_image(buf.getvalue()).getpixel((0, 0)) == (255, 255, 255)
 
 
 class TestErrors:
@@ -104,9 +132,14 @@ class TestErrors:
         assert resp.json()["error"]["code"] == code
         assert resp.json()["error"]["message"]
 
-    def test_gif_rejected(self, client):
-        """GIF 不在接受的格式裡。"""
-        self.assert_error(client.post("/api/v1/invoice-ocr", files={"file": ("a.gif", make_image("GIF"))}),
+    def test_unsupported_format_rejected(self, client):
+        """TGA 不在接受的格式裡。"""
+        self.assert_error(client.post("/api/v1/invoice-ocr", files={"file": ("a.tga", make_image("TGA"))}),
+                          415, "UNSUPPORTED_FORMAT")
+
+    def test_broken_pdf(self, client):
+        """檔頭是 PDF、內容是壞的。"""
+        self.assert_error(client.post("/api/v1/invoice-ocr", files={"file": ("a.pdf", b"%PDF-1.7 broken")}),
                           415, "UNSUPPORTED_FORMAT")
 
     def test_not_an_image(self, client):
@@ -114,8 +147,8 @@ class TestErrors:
                           415, "UNSUPPORTED_FORMAT")
 
     def test_extension_does_not_matter(self, client):
-        """檢查的是檔案內容：GIF 改名成 .png 一樣會被擋下。"""
-        self.assert_error(client.post("/api/v1/invoice-ocr", files={"file": ("a.png", make_image("GIF"))}),
+        """檢查的是檔案內容：TGA 改名成 .png 一樣會被擋下。"""
+        self.assert_error(client.post("/api/v1/invoice-ocr", files={"file": ("a.png", make_image("TGA"))}),
                           415, "UNSUPPORTED_FORMAT")
 
     def test_empty_file(self, client):

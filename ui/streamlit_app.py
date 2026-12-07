@@ -15,6 +15,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import threading
 
 import requests
 import streamlit as st
@@ -33,6 +34,32 @@ def fetch_engines() -> dict:
     return resp.json()
 
 
+# PDFium 不能多個執行緒同時使用，而 Streamlit 每個瀏覽器分頁是一個執行緒，所以用一把共用的鎖排隊
+@st.cache_resource
+def pdf_lock() -> threading.Lock:
+    return threading.Lock()
+
+
+def load_preview(data: bytes) -> tuple[Image.Image, int]:
+    """把上傳的檔案變成可以顯示的圖，回傳 (圖, 總頁數)。PDF、GIF 動畫只顯示第一頁。"""
+    if b"%PDF-" in data[:1024]:
+        import pypdfium2 as pdfium
+
+        with pdf_lock():
+            pdf = pdfium.PdfDocument(data)
+            try:
+                page = pdf[0]
+                img = page.render(scale=2).to_pil()  # 預覽用，144 DPI 就夠
+                page.close()
+                return img, len(pdf)
+            finally:
+                pdf.close()
+    img = Image.open(io.BytesIO(data))
+    pages = getattr(img, "n_frames", 1) if img.format in ("GIF", "TIFF") else 1
+    # 依 EXIF 轉正，顯示的方向才會跟辨識時一致
+    return ImageOps.exif_transpose(img), pages
+
+
 def error_message(resp: requests.Response) -> str:
     """把 API 的錯誤回應 {"error": {"code", "message"}} 轉成一行文字。"""
     try:
@@ -43,7 +70,7 @@ def error_message(resp: requests.Response) -> str:
 
 
 st.title("🧾 台灣統一發票 OCR 欄位擷取")
-st.caption("上傳一張發票圖片，擷取發票類型、發票號碼、期別、開立日期、賣方統一編號。")
+st.caption("上傳一張發票的圖片或 PDF，擷取發票類型、發票號碼、期別、開立日期、賣方統一編號。")
 
 # ---- 取得引擎清單；API 連不上就停在這裡 ----
 try:
@@ -92,9 +119,9 @@ with st.sidebar:
 
 # ---- 上傳 ----
 format_text = "、".join(formats)
-st.info(f"**只接受這些圖片格式：{format_text}**（單檔上限 {max_mb} MB，一次一張）。"
-        "不接受 PDF、HEIC、GIF；iPhone 的 HEIC 照片請先轉成 JPG。")
-uploaded = st.file_uploader("上傳發票圖片", type=formats, accept_multiple_files=False,
+st.info(f"**只接受這些檔案格式：{format_text}**（單檔上限 {max_mb} MB，一次一個檔案）。"
+        "PDF 和 GIF 動畫只辨識第一頁。不接受 HEIC；iPhone 的 HEIC 照片請先轉成 JPG。")
+uploaded = st.file_uploader("上傳發票圖片或 PDF", type=formats, accept_multiple_files=False,
                             help=f"接受的格式：{format_text}。上限 {max_mb} MB。")
 
 if uploaded is None:
@@ -105,12 +132,13 @@ left, right = st.columns(2)
 
 # ---- 左欄：顯示上傳的圖片 ----
 with left:
-    st.subheader("上傳的圖片")
+    st.subheader("上傳的檔案")
     try:
-        # 依 EXIF 轉正，顯示的方向才會跟辨識時一致
-        preview = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
-        st.image(preview, caption=f"{uploaded.name}（{preview.width}×{preview.height}，{len(data) / 1024:.0f} KB）",
-                 width="stretch")
+        preview, pages = load_preview(data)
+        size = f"{len(data) / 1024:.0f} KB"
+        caption = (f"{uploaded.name}（第 1 頁，共 {pages} 頁，{size}）" if pages > 1
+                   else f"{uploaded.name}（{preview.width}×{preview.height}，{size}）")
+        st.image(preview, caption=caption, width="stretch")
     except Exception:
         st.warning("這個檔案無法當成圖片顯示。")
 
@@ -143,6 +171,8 @@ with right:
         st.stop()
 
     result, timing = body["result"], body["timing"]
+    if body["pages"] > 1:
+        st.warning(f"這個檔案有 {body['pages']} 頁，只辨識了第 1 頁。其他頁請分開上傳。")
 
     # 輸出的 JSON（跟 invoice_extract.py extract 的格式相同）
     st.json(result)

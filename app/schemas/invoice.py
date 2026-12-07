@@ -33,6 +33,7 @@ class InvoiceOcrResponse(BaseModel):
 
     filename: str = Field(..., description="上傳的檔名")
     engine: str = Field(..., description="實際使用的 OCR 引擎")
+    pages: int = Field(..., description="檔案的總頁數。一般圖片是 1；PDF、GIF 動畫、多頁 TIFF 大於 1 時，只有第 1 頁被辨識")
     result: InvoiceFields
     timing: Timing
     engine_model_load_s: Optional[float] = Field(
@@ -58,5 +59,5 @@ class EnginesResponse(BaseModel):
 
     default_engine: str = Field(..., description="請求沒指定 engine 時使用的引擎")
     engines: List[EngineInfo]
-    accepted_formats: List[str] = Field(..., description="接受的圖片格式（副檔名）")
+    accepted_formats: List[str] = Field(..., description="接受的檔案格式（副檔名）")
     max_upload_mb: int = Field(..., description="上傳檔案的大小上限（MB）")

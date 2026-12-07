@@ -3,6 +3,8 @@
 easyocr>=1.7.2
 zxing-cpp>=3.0
 pillow>=11.0
+# 讀 PDF（把第一頁畫成圖）。底層是 Google 的 PDFium
+pypdfium2>=4.30
 numpy>=2.0
 opencv-python-headless>=4.10
 # Apple Vision 只能在 macOS 上使用；在 Linux / Docker 裡不會安裝
