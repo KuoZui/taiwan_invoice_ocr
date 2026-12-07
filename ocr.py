@@ -54,7 +54,7 @@ def load_reader(langs=("ch_tra", "en"), gpu: bool = False):
     return easyocr.Reader(list(langs), gpu=gpu, verbose=False)
 
 
-def recognize(img, reader, paragraph: bool = False, min_conf: float = 0.0) -> list[dict]:
+def recognize(img, reader, paragraph: bool = False, min_conf: float = 0.0, max_side: int = 0) -> list[dict]:
     """辨識一張圖（BGR numpy 陣列），回傳 [{"text", "confidence", "box"}, …]。資料全程在記憶體。
 
     不直接呼叫 reader.readtext(img)，而是分成「找文字位置」「認字」兩步，各給它正確的圖：
@@ -63,8 +63,16 @@ def recognize(img, reader, paragraph: bool = False, min_conf: float = 0.0) -> li
     原因：readtext 收到像素陣列時，會把陣列原封不動（BGR）交給找位置的模型，等於紅藍互換；
     只有給「檔案路徑」時它才會自己讀成 RGB。分兩步呼叫，結果才會跟給檔案路徑一致，又不必寫暫存檔。
     兩個函式的其他參數都用預設值，跟 readtext 的預設值相同。
+
+    max_side > 0 而且圖的長邊超過它時，先等比例縮小再辨識，回傳的座標會換算回原圖。
+    辨識時間和記憶體用量大致跟像素數成正比，手機原尺寸的照片不縮小的話尖峰記憶體會到好幾 GB。
     """
     import cv2
+
+    scale = 1.0
+    if max_side and max(img.shape[:2]) > max_side:
+        scale = max_side / max(img.shape[:2])
+        img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
 
     rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
     grey = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -82,7 +90,7 @@ def recognize(img, reader, paragraph: bool = False, min_conf: float = 0.0) -> li
         results.append({
             "text": text,
             "confidence": round(conf, 4) if conf is not None else None,
-            "box": [[int(x), int(y)] for x, y in box],
+            "box": [[int(x / scale), int(y / scale)] for x, y in box],
         })
     return results
 
@@ -133,6 +141,8 @@ def main() -> int:
                         help="辨識語言（預設：ch_tra en；簡中用 ch_sim，日文 ja）")
     parser.add_argument("--gpu", action="store_true", help="使用 GPU（需安裝 CUDA 版 PyTorch）")
     parser.add_argument("--min-conf", type=float, default=0.0, help="最低信心值，低於此值的結果會被過濾")
+    parser.add_argument("--max-side", type=int, default=0, metavar="PX",
+                        help="圖片長邊超過這個像素數就先縮小再辨識（省時間與記憶體）。預設 0 = 不縮小")
     add_arguments(parser)
     parser.add_argument("--paragraph", action="store_true", help="將相鄰文字合併成段落")
     parser.add_argument("--barcode", action="store_true",
@@ -159,7 +169,7 @@ def main() -> int:
         try:
             img = load_image(img_path)
             t0 = time.perf_counter()
-            results = recognize(img, reader, args.paragraph, args.min_conf)
+            results = recognize(img, reader, args.paragraph, args.min_conf, args.max_side)
             ocr_s = time.perf_counter() - t0
             total_s += ocr_s
         except Exception as e:  # 單張圖失敗不影響其他圖

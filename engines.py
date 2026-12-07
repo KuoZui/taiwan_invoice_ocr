@@ -28,6 +28,11 @@ import time
 # 大圖先縮小再交給 PaddleOCR 的長邊上限（像素）。0 = 不縮小。
 # 實測：手機原尺寸照片（4032 像素）縮到 2000，辨識時間約為原本的 1/3.6，準確率沒有下降。
 PADDLE_MAX_SIDE = int(os.environ.get("PADDLE_MAX_SIDE", "2000"))
+# EasyOCR 也一樣，主要是為了記憶體。0 = 不縮小。
+# 實測（容器裡辨識一張 3024×4032 的照片）：不縮小尖峰約 5.9 GB，縮到 2000 約 4.2 GB，1600 約 3.2 GB；
+# 41 張樣本的準確率在 1280～不縮小之間沒有差別（131～132/205）。
+# 設 2560 以上沒有效果：EasyOCR 內部本來就會把找文字位置用的圖縮到 2560。
+EASYOCR_MAX_SIDE = int(os.environ.get("EASYOCR_MAX_SIDE", "1600"))
 
 
 class Engine:
@@ -41,7 +46,8 @@ class Engine:
     def __init__(self) -> None:
         self._model = None
         self.load_seconds: float | None = None  # 模型載入花的秒數；還沒載入是 None
-        # 同一個引擎一次只做一件事：這些 OCR 套件的模型物件不保證可以多執行緒同時使用
+        # 同一個引擎一次只做一件事。實測多個執行緒同時用同一個模型：PaddleOCR 會回傳別張圖的結果；
+        # EasyOCR、Apple Vision 結果正確，但套件沒有保證，處理量也只多兩三成，所以一律排隊。
         self._lock = threading.Lock()
 
     # ---- 子類別要實作的三個方法 ----
@@ -160,7 +166,8 @@ class EasyOCREngine(Engine):
         return easyocr_cli.load_reader(["ch_tra", "en"])
 
     def _recognize(self, reader, img, crop: bool) -> list[dict]:
-        return self._cli.recognize(_bgr(img), reader)
+        # 裁切的號碼小圖不縮小（本來就不大，而且數字需要解析度）
+        return self._cli.recognize(_bgr(img), reader, max_side=0 if crop else EASYOCR_MAX_SIDE)
 
 
 class PaddleEngine(Engine):
