@@ -150,13 +150,65 @@ pip install -r requirements-paddle.txt   # PaddleOCR（選用，不合規，僅�
 | `requirements.txt` | easyocr、zxing-cpp、pillow、pypdfium2、numpy、opencv；macOS 上另外安裝 pyobjc-framework-Vision |
 | `requirements-api.txt` | fastapi、uvicorn、python-multipart、pydantic-settings |
 | `requirements-ui.txt` | streamlit、requests、pillow、pypdfium2（預覽上傳的 PDF） |
-| `requirements-paddle.txt` | paddlepaddle、paddleocr |
+| `requirements-paddle.txt` | paddlepaddle（固定 3.2.2）、paddleocr |
 | `requirements-dev.txt` | pytest、httpx |
 
 EasyOCR 和 PaddleOCR 第一次使用時會自動下載模型（EasyOCR 到 `~/.EasyOCR`，PaddleOCR 到 `~/.paddlex`）。
 想先下載好可以執行 `python scripts/download_models.py`。
 
+> **paddlepaddle 固定在 3.2.2。** 3.3.1 在 x86 的 CPU 上（Windows 11、Ryzen 9 8940HX、Python 3.13 實測）辨識時會出錯：
+> `NotImplementedError: ConvertPirAttribute2RuntimeAttribute not support [pir::ArrayAttribute<pir::DoubleAttribute>]`，
+> 這是它預設開啟的 oneDNN（MKL-DNN）加速造成的。設環境變數 `PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT=False` 關掉加速可以避開，
+> 但 41 張的辨識時間會從約 103 秒變成約 773 秒。3.2.2 開著加速可以正常執行，準確率相同（191/205）。
+> `requirements-paddle.txt`、`Dockerfile`、`scripts/setup_mac.sh` 三處都固定同一個版本。
+
 離開虛擬環境用 `deactivate`。
+
+### 在 Windows 上安裝
+
+在 Windows 11（Python 3.13.17）實測過：指令列的 `extract` 與 `eval`、測試（`pytest tests`，26 個全過）、REST API（EasyOCR 與 PaddleOCR 同時載入）、Demo 網頁（確認能啟動並連上 API，沒有實際在瀏覽器上傳檔案）。
+
+```powershell
+python -m venv .venv              # Python 3.13
+.venv\Scripts\activate
+pip install -r requirements.txt   # 其餘 requirements 檔同上
+python invoice_extract.py extract 發票.jpg --engine easyocr
+```
+
+- **沒有 Apple Vision**，指令列的預設引擎不能用，要加 `--engine easyocr` 或 `--engine paddle`。REST API 的預設引擎會自動變成 EasyOCR。
+- **`scripts/*.sh` 不能直接用**（路徑是 `.venv/bin/python`）。REST API 與 Demo 網頁要開兩個 PowerShell 視窗分別啟動：
+
+  ```powershell
+  # 視窗 1：REST API（http://localhost:8000/docs）
+  $env:PRELOAD_ENGINES = 'all'
+  .venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+
+  # 視窗 2：Demo 網頁（http://localhost:8501）
+  $env:API_URL = 'http://127.0.0.1:8000'
+  .venv\Scripts\python.exe -m streamlit run ui/streamlit_app.py --server.port 8501 --server.address 127.0.0.1
+  ```
+- **智慧型應用程式控制（Smart App Control）會擋掉沒有簽章的執行檔與 DLL**，錯誤訊息是「應用程式控制原則已封鎖此檔案」。實測遇到兩個：
+  - `uv` 下載的 Python（`python.exe` 沒有簽章）。改用 python.org 的官方安裝檔（`winget install Python.Python.3.13`）就可以。
+  - PaddlePaddle 的 `libpaddle.pyd`：`import paddle` 會失敗，PaddleOCR 完全不能用。EasyOCR／PyTorch 不受影響。
+  
+  它沒有「只放行某個檔案」的設定，要用 PaddleOCR 只能整個關掉：Windows 安全性 → 應用程式與瀏覽器控制 → 智慧型應用程式控制設定 → 關閉。
+  關掉是全系統的；較舊的 Windows 11 版本關掉後要重設 Windows 才能再打開，關之前先看設定頁面上的說明。
+- **要用 NVIDIA GPU 跑 EasyOCR**：把 PyTorch 換成 CUDA 版，再設環境變數 `EASYOCR_GPU=1`。RTX 5070 實測可用的是 CUDA 13.0 版（安裝檔約 2 GB）：
+
+  ```powershell
+  pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130 --force-reinstall --no-deps
+  $env:EASYOCR_GPU = '1'
+  ```
+- **要用 NVIDIA GPU 跑 PaddleOCR**：GPU 版不在 PyPI 上，要從 Paddle 自己的套件來源安裝，而且不能跟 CPU 版裝在同一個虛擬環境。
+  RTX 5070 實測可用的是 CUDA 12.9 版，裝好後 PaddleOCR 會自動使用 GPU：
+
+  ```powershell
+  pip install paddlepaddle-gpu==3.2.2 -i https://www.paddlepaddle.org.cn/packages/stable/cu129/
+  ```
+- **`paddlepaddle-gpu` 不能跟上面那個 CUDA 13.0 版的 PyTorch 裝在同一個虛擬環境。** 兩邊各帶一份不同版本的 cuDNN（檔名都是 `cudnn64_9.dll`），
+  裝在一起時 PaddleOCR 會載入失敗（`Error loading … cudnn_cnn64_9.dll`），連單獨使用 PaddleOCR 也一樣，因為 paddleocr 會先載入 PyTorch。
+  實測可以的組合是 EasyOCR 用 GPU＋PaddleOCR 用 CPU（同一個環境），或是各用一個環境。
+  Docker 裡兩個都用 GPU 的做法是 PyTorch 改裝 CUDA 12.9 版（見 [用 NVIDIA GPU](#用-nvidia-gpu選用)），這個做法在 Windows 上直接執行時沒有試過。
 
 ## 指令列
 
@@ -595,6 +647,57 @@ docker run --rm -p 8501:8501 -p 8000:8000 taiwan-invoice-ocr-demo:paddle
 
 這個 image 含有中國大陸的產品，不能用在政府專案的正式環境。
 
+### 用 NVIDIA GPU（選用）
+
+預設的 image 只用 CPU。主機是 x86、有 NVIDIA 顯示卡時，可以建置 GPU 版（Mac 不能用）。用 `WITH_GPU` 決定哪個引擎用 GPU：
+
+| `WITH_GPU` | EasyOCR | PaddleOCR（要加 `WITH_PADDLE=1`） | 說明 |
+|---|---|---|---|
+| `0`（預設） | CPU | CPU | |
+| `easyocr` | GPU | CPU | 裝 CUDA 13.0 版的 PyTorch |
+| `paddle` | CPU | GPU | 裝 CUDA 12.9 版的 `paddlepaddle-gpu`。一定要同時加 `WITH_PADDLE=1` |
+| `all` | GPU | GPU | 兩個都裝，PyTorch 改用 CUDA 12.9 版（2.9.0）。一定要同時加 `WITH_PADDLE=1` |
+
+```bash
+# EasyOCR 用 GPU
+docker build --build-arg WITH_GPU=easyocr -t taiwan-invoice-ocr-demo:gpu .
+docker run --rm --gpus all -p 8501:8501 -p 8000:8000 taiwan-invoice-ocr-demo:gpu
+
+# PaddleOCR 用 GPU／兩個都用 GPU
+docker build --build-arg WITH_GPU=paddle --build-arg WITH_PADDLE=1 -t taiwan-invoice-ocr-demo:gpu .
+docker build --build-arg WITH_GPU=all    --build-arg WITH_PADDLE=1 -t taiwan-invoice-ocr-demo:gpu .
+
+# 或用 docker compose（疊上 GPU 的設定檔；WITH_GPU 不設就是 easyocr）
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build
+```
+
+- 要連 PaddleOCR 一起裝：`docker build` 多加 `--build-arg WITH_PADDLE=1`；`docker compose` 則是先設環境變數 `WITH_PADDLE=1`
+  （macOS／Linux 寫在指令前面：`WITH_PADDLE=1 docker compose …`；PowerShell 先執行 `$env:WITH_PADDLE = '1'`）。`WITH_GPU` 也是同樣的寫法。
+- 主機要有 NVIDIA 驅動程式；Linux 另外要安裝 NVIDIA Container Toolkit，Windows 用 Docker Desktop（WSL2）。
+- image 裡 `EASYOCR_GPU` 設成 `auto`：裝的是 CUDA 版 PyTorch 而且執行時看得到顯示卡，EasyOCR 才用 GPU。執行時忘了加 `--gpus all` 會退回用 CPU。
+  PaddleOCR 裝的是 GPU 版時，偵測到顯示卡會自動使用。
+- 模型會佔用顯示卡的記憶體，行程結束才釋放。
+
+**實測**（Windows 11＋Docker Desktop／WSL2、Ryzen 9 8940HX、RTX 5070 Laptop 8 GB）。四種都用 `--target api --build-arg WITH_PADDLE=1` 建置，
+把樣本資料夾掛進容器執行 `invoice_extract.py eval`，全部 41 張、沒有設記憶體上限。準確率四種都跟直接執行相同（PaddleOCR 191/205，EasyOCR 132～133/205）。
+
+| `WITH_GPU` | EasyOCR 41 張 | PaddleOCR 41 張 | 顯示卡記憶體尖峰 | image 大小（各層合計／`docker images` 顯示） |
+|---|---|---|---|---|
+| `0` | CPU，385～590 秒 | CPU，163～173 秒 | — | 約 3.7 GB／4.94 GB |
+| `easyocr` | GPU，71～94 秒 | CPU，78～152 秒 | 約 6.4 GB | 約 8.4 GB／12.5 GB |
+| `paddle` | CPU，約 580 秒 | GPU，26～34 秒 | 約 3.5 GB | 約 10.9 GB／17 GB |
+| `all`（兩個引擎在同一個行程） | GPU，93～102 秒 | GPU，56～66 秒 | 約 7.8 GB | 約 13.1 GB／20.5 GB |
+
+- **`all` 幾乎用滿 8 GB 的顯示卡記憶體**，沒有餘裕；兩個引擎也都比各自獨佔 GPU 時慢（PaddleOCR 單獨跑是 33 秒）。顯示卡記憶體不到 12 GB 時，建議用 `easyocr` 或 `paddle`。
+- **CPU 的時間每次差很多**（同一個 image、同一個指令，EasyOCR 量到 385 秒也量到 590 秒；`easyocr` 的 image 裡 PaddleOCR 量到 78 秒也量到 152 秒），原因沒有查清，表中列的是量到的範圍。GPU 的時間比較穩定。
+- **GPU 版的 image 很大**，大部分是 NVIDIA 的 CUDA 套件（約 4.5 GB）和 `paddlepaddle-gpu` 本身（約 3.1 GB）。`docker images` 顯示的數字比各層合計大，是 Docker Desktop 的儲存方式造成的。
+- **`all` 的 `pip check` 會有警告**：`paddlepaddle-gpu` 指定的 CUDA 套件版本（例如 cuDNN 9.9.0.52）跟 PyTorch 2.9.0 要的（cuDNN 9.10.2.21）不同，image 裡裝的是 PyTorch 要的那一份。
+  實測 PaddleOCR 用這一份可以正常執行，但這不是 Paddle 官方支援的組合。
+- **建置時的兩個限制**（Dockerfile 已經處理，改 Dockerfile 時要留意）：
+  - `paddlepaddle-gpu` 沒有顯示卡驅動程式就無法載入（`libcuda.so.1`），而 build 的時候沒有顯示卡。所以模型是在另一個階段用 CPU 版下載，再複製過來。
+  - CUDA 13.0 版的 PyTorch 和 CUDA 12.9 版的 `paddlepaddle-gpu` 不能裝在一起：兩套 CUDA 套件會互相覆蓋檔案，PyTorch 會載入失敗（`undefined symbol: ncclCommResume`）。
+- **沒有測過的**：`demo` 這個 target 的 GPU 版（上面測的都是 `api`）、`docker-compose.gpu.yml`、以及 `docker-compose.yml` 的 4 GB 記憶體上限對 GPU 版夠不夠用。
+
 ### 容器的設定
 
 用 `-e` 設定環境變數，例如 `docker run -e PRELOAD_ENGINES=all …`。可用的變數見[環境變數](#環境變數)。
@@ -818,9 +921,9 @@ EasyOCR 的數字是「大圖先縮到長邊 1600 像素再辨識」的結果（
 - 要得到新的公正分數，需要再用一批沒用過的發票來測。
 - 新加入的收銀機發票和電子發票來自少數幾家店、同一種拍攝方式，分數不代表各種店家和拍攝條件。
 
-### 速度（這台 Mac，僅供參考）
+### 速度（MacBook Pro M5，僅供參考）
 
-全部 41 張、不使用快取：
+MacBook Pro（M5、32 GB 記憶體），全部 41 張、不使用快取：
 
 | 引擎 | 模型載入 | 辨識擷取 41 張 | 平均每張 |
 |---|---|---|---|
@@ -830,6 +933,35 @@ EasyOCR 的數字是「大圖先縮到長邊 1600 像素再辨識」的結果（
 
 - 手機原尺寸的照片（3024×4032）比截圖大小的圖慢很多；41 張裡有 13 張是這種大圖。
 - 套件更新後第一次載入 PaddleOCR 要下載新版模型，會多花幾十秒。
+
+### 速度對照：MacBook Pro M5 與一台 Windows 筆電（僅供參考）
+
+- **Mac**：MacBook Pro（M5、32 GB 記憶體），直接執行。
+- **Windows**：Windows 11、AMD Ryzen 9 8940HX（16 核）、31 GB 記憶體、NVIDIA RTX 5070 Laptop（8 GB）、Python 3.13，直接執行（不經過 Docker）。
+
+全部 41 張、不使用快取，一次只跑一個引擎。Windows 的每種設定只跑一次（EasyOCR 的 GPU 跑了三次：109、70、75 秒，表中是最後一次；
+第一次同時有別的辨識在跑）。Mac 的數字是上一節的，放在一起對照：
+
+| 引擎 | 機器 | 設定 | 模型載入 | 辨識擷取 41 張 | 平均每張 | 準確率（欄位） |
+|---|---|---|---|---|---|---|
+| Apple Vision | Mac | — | 約 0.3 秒 | 約 18 秒 | 約 0.45 秒 | 184/205 |
+| Apple Vision | Windows | 不能使用 | — | — | — | — |
+| EasyOCR | Mac | — | 約 3 秒 | 約 204 秒 | 約 5.0 秒 | 132/205 |
+| EasyOCR | Windows | CPU（PyTorch 2.15.0） | 7.1 秒 | 309 秒 | 7.5 秒 | 132/205 |
+| EasyOCR | Windows | GPU（PyTorch 2.14.1，CUDA 13.0） | 5.6 秒 | 75 秒 | 1.8 秒 | 132/205 |
+| PaddleOCR（不合規，僅對照） | Mac | — | 約 3 秒 | 約 274 秒 | 約 6.7 秒 | 191/205 |
+| PaddleOCR（不合規，僅對照） | Windows | CPU，paddlepaddle 3.2.2 | 4.9 秒 | 103 秒 | 2.5 秒 | 191/205 |
+| PaddleOCR（不合規，僅對照） | Windows | CPU，paddlepaddle 3.3.1，關掉 oneDNN | 4.7 秒 | 773 秒 | 18.9 秒 | 191/205 |
+| PaddleOCR（不合規，僅對照） | Windows | GPU，paddlepaddle-gpu 3.2.2（CUDA 12.9） | 30.6 秒 | 37 秒 | 0.9 秒 | 191/205 |
+
+- **最快的仍是 Mac 上的 Apple Vision**（約 18 秒）；Windows 上最快的 PaddleOCR GPU 版（37 秒）約為它的 2 倍時間。
+- **EasyOCR 在 Windows 上比 Mac 慢約 1.5 倍**，原因沒有查清。電源計畫、執行緒數（8／16／32）都試過，預設的 16 條已經是最快的；PyTorch 的 oneDNN、MKL 也都是啟用的。
+- **PaddleOCR 在 Windows 的 CPU 上比 Mac 快約 2.7 倍，GPU 快約 7.4 倍。** Mac 的數字是用哪一版 paddlepaddle 量的沒有記錄。
+- **PaddleOCR 在 x86 的 CPU 上靠 oneDNN 加速**，開著比關掉快約 7.5 倍。3.3.1 開著會出錯，所以版本固定在 3.2.2（見[本機安裝](#本機安裝)）。
+- **EasyOCR 用 GPU 比 CPU 快約 4 倍**（309 秒 → 75 秒），顯示卡記憶體尖峰約 6.1 GB（8 GB 的顯示卡）。準確率跟 Mac 的數字逐格相同（整張全對 9/41）。
+- **PaddleOCR GPU 的 37 秒裡有約 8 秒是條碼掃描**（在 CPU 上執行），OCR 本身約 29 秒。這個數字是在「paddlepaddle-gpu＋CPU 版 PyTorch」的環境量的。
+- **這個環境裡兩個引擎不能同時用 GPU**（cuDNN 版本衝突，見[在 Windows 上安裝](#在-windows-上安裝)）；Docker 裡可以，見 [用 NVIDIA GPU](#用-nvidia-gpu選用)。
+- 準確率跟 Mac 上的數字相同；EasyOCR 用 CPU 時整張全對是 10/41（Mac 是 9/41），各欄位有 1 格的出入。
 
 ## 樣本與標註
 
@@ -936,6 +1068,8 @@ REST API：
 | `LOG_TO_FILE` | 是否寫 log 檔。`false` 只輸出到終端機 | `true` |
 | `PADDLE_MAX_SIDE` | 交給 PaddleOCR 前，圖片長邊超過這個像素數就先縮小。`0` 是不縮小 | `2000` |
 | `EASYOCR_MAX_SIDE` | 交給 EasyOCR 前，圖片長邊超過這個像素數就先縮小（主要是為了省記憶體）。`0` 是不縮小 | `1600` |
+| `EASYOCR_GPU` | EasyOCR 是否使用 NVIDIA GPU（需安裝 CUDA 版 PyTorch）。`1` 是使用；`auto` 是有 CUDA 版 PyTorch 而且看得到顯示卡才使用 | 不使用；Docker image 是 `auto` |
+| `EASYOCR_THREADS` | EasyOCR（PyTorch）在 CPU 上用幾條執行緒。`0` 是自動（PyTorch 的預設值）。在 Windows 上，PaddleOCR 在同一個行程裡辨識過之後會把這個數字改成 1（Linux 容器裡沒有這個現象），所以每次辨識前都會設回來 | `0` |
 | `PORT` | API 的埠（Docker 與啟動腳本使用） | `8000` |
 | `WORKERS` | uvicorn 的 worker 數（只有 API image 使用）。每個 worker 各自載入一份模型 | `1` |
 

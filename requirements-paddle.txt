@@ -1,6 +1,6 @@
 # 選用：PaddleOCR（對照用）
 # 注意：PaddleOCR 是中國大陸百度的產品，政府專案不得使用，只能當對照組。
 # 不安裝這個檔案，服務照常運作，只是引擎清單裡不會有 paddle。
-paddlepaddle>=3.0.0
+paddlepaddle==3.2.2
 paddleocr[doc-parser]>=3.0.0
 python-docx

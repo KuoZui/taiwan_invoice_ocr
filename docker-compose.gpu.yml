@@ -1,0 +1,34 @@
+# NVIDIA GPU 版的設定，疊在 docker-compose.yml 上使用：
+#
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build
+#   WITH_PADDLE=1 WITH_GPU=paddle docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build
+#
+# WITH_GPU 決定哪個引擎用 GPU：easyocr（預設）、paddle、all。說明見 Dockerfile 與 README。
+# 需要 x86 的主機、NVIDIA 顯示卡與驅動程式；Linux 要另外安裝 NVIDIA Container Toolkit，
+# Windows 用 Docker Desktop（WSL2）。Mac 不能用。
+services:
+  demo:
+    build:
+      args:
+        WITH_GPU: ${WITH_GPU:-easyocr}
+    image: taiwan-invoice-ocr-demo:gpu
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  api:
+    build:
+      args:
+        WITH_GPU: ${WITH_GPU:-easyocr}
+    image: taiwan-invoice-ocr-api:gpu
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

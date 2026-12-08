@@ -32,7 +32,7 @@ echo "==> 安裝套件（EasyOCR、Apple Vision、REST API、Demo 網頁）"
 
 if [ "$1" = "--paddle" ]; then
     echo "==> 安裝 PaddleOCR（不合規，僅對照／展示用）"
-    "$PY" -m pip install -q paddlepaddle paddleocr
+    "$PY" -m pip install -q paddlepaddle==3.2.2 paddleocr
 fi
 
 echo "==> 下載模型（之後啟動就不必再下載）"

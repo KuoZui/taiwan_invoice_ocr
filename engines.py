@@ -33,6 +33,13 @@ PADDLE_MAX_SIDE = int(os.environ.get("PADDLE_MAX_SIDE", "2000"))
 # 41 張樣本的準確率在 1280～不縮小之間沒有差別（131～132/205）。
 # 設 2560 以上沒有效果：EasyOCR 內部本來就會把找文字位置用的圖縮到 2560。
 EASYOCR_MAX_SIDE = int(os.environ.get("EASYOCR_MAX_SIDE", "1600"))
+# EasyOCR 是否使用 GPU（需安裝 CUDA 版 PyTorch）。預設不用。
+#   1    ：使用
+#   auto ：裝的是 CUDA 版 PyTorch 而且看得到顯示卡才使用（Docker image 的設定）
+EASYOCR_GPU = os.environ.get("EASYOCR_GPU", "").strip().lower()
+# EasyOCR（PyTorch）在 CPU 上用幾條執行緒。0 = 自動（PyTorch 的預設值，通常是實體核心數）。
+# 需要這個設定的原因見 EasyOCREngine._recognize。
+EASYOCR_THREADS = int(os.environ.get("EASYOCR_THREADS", "0"))
 
 
 class Engine:
@@ -163,9 +170,24 @@ class EasyOCREngine(Engine):
         import ocr as easyocr_cli
 
         self._cli = easyocr_cli
-        return easyocr_cli.load_reader(["ch_tra", "en"])
+        import torch
+
+        gpu = EASYOCR_GPU in ("1", "true", "yes") or (EASYOCR_GPU == "auto" and torch.cuda.is_available())
+        reader = easyocr_cli.load_reader(["ch_tra", "en"], gpu=gpu)
+
+        self._torch = torch
+        threads = torch.get_num_threads()
+        if "paddle" in sys.modules:
+            # PaddleOCR 先載入的話，這時讀到的可能已經是被它改小的值；至少用邏輯核心數的一半
+            threads = max(threads, (os.cpu_count() or 2) // 2)
+        self._threads = EASYOCR_THREADS or threads
+        return reader
 
     def _recognize(self, reader, img, crop: bool) -> list[dict]:
+        # PaddleOCR 在同一個行程裡辨識過之後，PyTorch 的執行緒數會被改成 1，EasyOCR 會慢好幾倍
+        # （x86 的 Windows 實測：同一張圖 8 秒變 44 秒）。所以每次辨識前都設回來。
+        if self._torch.get_num_threads() != self._threads:
+            self._torch.set_num_threads(self._threads)
         # 裁切的號碼小圖不縮小（本來就不大，而且數字需要解析度）
         return self._cli.recognize(_bgr(img), reader, max_side=0 if crop else EASYOCR_MAX_SIDE)
 
