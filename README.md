@@ -702,6 +702,8 @@ docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build
 
 用 `-e` 設定環境變數，例如 `docker run -e PRELOAD_ENGINES=all …`。可用的變數見[環境變數](#環境變數)。
 
+> **測試環境**：這一節的記憶體與速度數字，都是在同一台 Mac 上量的——Apple M5（10 核心）、32 GB 記憶體、Docker Desktop（分配 10 核心、約 7.75 GB），容器是 arm64 的 Linux，跑在 Docker Desktop 的虛擬機裡。
+
 - **記憶體**：要看辨識時的尖峰，不能只看閒置。圖越大尖峰越高。下表是容器裡「一個行程、只載入一個引擎」的實測數字與建議值：
 
   | 只載入這個引擎 | 模型載入後（閒置） | 辨識小圖（691×447）的尖峰 | 辨識手機照片（3024×4032）的尖峰 | 建議給容器的記憶體 |
