@@ -38,9 +38,12 @@
            → 把 OCR 結果整理成 Doc（正規化文字 + 座標 + 分行）
            → find_type / find_number / find_period / find_date / find_seller_ban 各自擷取一個欄位
            │
-           └─③ 發票號碼只讀到字軌（兩個英文字母）、沒讀到 8 碼數字？
-                 手開發票的號碼印在斜線網底上，整張圖 OCR 時常讀不到。
-                 → 把字軌右邊的號碼框裁切、放大、去網底，再 OCR 一次（make_number_crops）
+           ├─③ 發票號碼只讀到字軌（兩個英文字母）、沒讀到 8 碼數字？
+           │     手開發票的號碼印在斜線網底上，整張圖 OCR 時常讀不到。
+           │     → 把字軌右邊的號碼框裁切、放大、去網底，再 OCR 一次（make_number_crops）
+           │
+           └─④ 二聯式、三聯式發票沒讀到開立日期？（手寫的月、日常讀不出來）
+                 → 從「中華民國」的「國」字右邊裁到圖片最右邊，用同一個引擎再 OCR 一次（make_date_crop）
 
 程式結構
 --------
@@ -49,12 +52,13 @@
     3. 欄位規則         find_*()：每個欄位一個函式，規則與理由寫在各函式的說明裡
     4. 電子發票條碼     extract_from_barcodes()、fill_from_ocr()
     5. 號碼裁切重辨識   make_number_crops()、number_from_crops()
-    6. 主流程與指令     extract_image()、cmd_extract / cmd_eval / cmd_dump
+    6. 日期裁切重辨識   find_date_anchor()、make_date_crop()、date_from_crop()
+    7. 主流程與指令     extract_image()、cmd_extract / cmd_eval / cmd_dump
 
 資料怎麼傳遞
 ------------
     - 引擎是直接匯入呼叫的（engines.py），圖片是 PIL.Image 物件，結果是 list[dict]。
-      沒有子行程，也沒有暫存檔：裁切的號碼小圖同樣只存在記憶體裡。
+      沒有子行程，也沒有暫存檔：裁切的號碼、日期小圖同樣只存在記憶體裡。
     - 模型只載入一次，同一次執行裡的每張圖共用。
     - 預設不使用快取。指令加上 --cache 時，才會把 OCR 結果存到 .ocr_cache/
       （會永久保留每張圖的 OCR 文字，含買受人、統編等；只在研究規則時用，正式環境不要開）。
@@ -216,7 +220,7 @@ def run_ocr(engine: str, img, crop: bool = False) -> list[dict]:
     """用指定引擎辨識一張圖（PIL.Image），回傳文字框清單。
 
     每一筆：{"text": 文字, "confidence": 信心值, "box": 四個角的座標 [[x, y] × 4]}
-    crop=True 表示這是裁切下來的發票號碼小圖（引擎會改用適合數字的設定）。
+    crop=True 表示這是裁切下來的小圖（Apple Vision 關掉語言校正，EasyOCR、PaddleOCR 不縮圖）。
     """
     return _cached(f"{engine}_crop" if crop else engine, img,
                    lambda: engines.get(engine).recognize(img, crop=crop))
@@ -945,7 +949,128 @@ def number_from_crops(track_text: str, crop_results: list[list[dict]]) -> str:
     return ""
 
 
-# ================================================================ 6. 主流程與指令
+# ================================================================ 6. 日期裁切重辨識
+#
+# 手開發票的月、日是手寫的，整張圖做 OCR 時常讀不到；但同一行印刷的「中華民國109年」通常讀得到。
+# 補救：從「國」字的右邊裁到圖片最右邊，把這一行放大後，用同一個引擎再辨識一次。
+
+# 只用在這兩種發票。其他發票的日期是印刷的；而且收銀機發票的期別「115年9-10月份」
+# 會被當成 9 月 10 日，實測 EasyOCR 因此多出 5 個錯的日期。
+DATE_CROP_TYPES = {"二聯式發票", "三聯式發票"}
+
+# 哪些引擎要做這一步。手開發票 20 張的開立日期，加上這一步前後的「對／錯／空白」：
+#     Apple Vision  6/0/14 → 8/0/12
+#     EasyOCR       1/1/18 → 1/1/18（沒有進步，每張多花約 0.7 秒）
+#     PaddleOCR     7/3/10 → 8/5/7 （多對 1 張，也多錯 2 張）
+# 不想讓某個引擎做這一步，從這裡拿掉即可。
+DATE_CROP_ENGINES = {"apple", "easyocr", "paddle"}
+
+DATE_CROP_HALF_HEIGHT = 1.7  # 上下各取幾個字高：半個字，加上 1.2 個字的餘裕（手寫字常超出格線）
+DATE_CROP_MIN_HEIGHT = 256   # 小圖高度不到這個像素就放大
+
+
+def find_date_anchor(doc: Doc) -> dict | None:
+    """找日期那一行印刷的「中華民國N年」，回傳「國」字的位置；找不到回傳 None。
+
+    回傳 {"x": 國字的右緣, "yc": 那一行的垂直中心, "h": 字高}。
+
+    - 比對的是「一整行接起來的文字」，所以「中華民國」「109年」被切成兩個框也找得到。
+    - 先找「民國N年」；找不到才放寬成「國」後面接 2～3 碼數字（「年」或「民」沒讀到的情況）。
+    - 跳過前面有「核准」的：那是核准日期，不是開立日期。同時有好幾個時取最上面的。
+    - OCR 只給整個框的座標，字的位置是估計的：中文字寬算 1、數字與英文算 0.55，依比例分配框的寬度。
+      中文印刷字接近正方形，所以字寬就當作字高；不用框的高度，因為框常被手寫的數字撐高。
+    """
+    def char_width(c: str) -> float:
+        return 1.0 if unicodedata.east_asian_width(c) in "WF" else 0.55
+
+    for pattern in (r"民國\d{2,3}年", r"國\D?\d{2,3}(?!\d)"):
+        found = []
+        for line, text in zip(doc.lines, doc.line_text):
+            for m in re.finditer(pattern, text):
+                if "核准" in text[max(m.start() - 6, 0):m.start()]:
+                    continue
+                k = text.index("國", m.start())  # 「國」是這一行的第幾個字
+                for it in line:                  # 找出「國」在哪個文字框裡
+                    if k < len(it["t"]):
+                        break
+                    k -= len(it["t"])
+                unit = (it["x1"] - it["x0"]) / sum(map(char_width, it["t"]))
+                found.append({"x": it["x0"] + unit * sum(map(char_width, it["t"][:k + 1])),
+                              "yc": (it["y0"] + it["y1"]) / 2, "h": unit})
+        if found:
+            return min(found, key=lambda a: a["yc"])
+    return None
+
+
+def make_date_crop(img, anchor: dict):
+    """裁切日期那一行：從「國」字右緣到圖片最右邊。回傳 PIL.Image；範圍是空的就回傳 None。
+
+    右邊裁到底，是因為手寫的月、日位置不固定，裁太窄會切掉「日」。小圖只存在記憶體裡，不寫檔。
+    """
+    from PIL import Image
+
+    half = DATE_CROP_HALF_HEIGHT * anchor["h"]
+    box = (max(int(anchor["x"]), 0), max(int(anchor["yc"] - half), 0),
+           img.width, min(int(anchor["yc"] + half), img.height))
+    if box[2] <= box[0] or box[3] <= box[1]:
+        return None
+    crop = img.crop(box)
+    if crop.height < DATE_CROP_MIN_HEIGHT:
+        scale = DATE_CROP_MIN_HEIGHT / crop.height
+        crop = crop.resize((max(round(crop.width * scale), 1), DATE_CROP_MIN_HEIGHT), Image.BICUBIC)
+    return crop
+
+
+def parse_month_day(text: str, roc_year: int) -> tuple[int, int] | None:
+    """從日期小圖的一行文字解析 (月, 日)；月、日沒有都讀到就回傳 None。
+
+    先去掉印刷的年份：最後一個「年」以前的都不要；沒讀到「年」就去掉期別的民國年以前的部分。
+    剩下的依序嘗試：
+        「12月30日」「12月30」   「月」前後的數字
+        「12 30」                「月」沒讀到：前兩組 1～2 碼數字（text 在框與框之間要留空白）
+        「1230」                 黏在一起的 3～4 碼數字：後兩碼是日
+    """
+    text = text.replace("曰", "日")
+    if "年" in text:
+        text = text[text.rindex("年") + 1:]
+    else:
+        m = re.search(rf"(?<!\d){roc_year}(?!\d)", text)
+        text = text[m.end():] if m else text
+    m = re.search(r"(\d{1,2})\s*\D?\s*月\s*\D?\s*(\d{1,2})", text)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    nums = re.findall(r"\d+", text)
+    if len(nums) >= 2 and len(nums[0]) <= 2 and len(nums[1]) <= 2:
+        return int(nums[0]), int(nums[1])
+    if nums and len(nums[0]) in (3, 4):
+        return int(nums[0][:-2]), int(nums[0][-2:])
+    return None
+
+
+def date_from_crop(items: list[dict], crop_height: int, period: str) -> str:
+    """從日期小圖的 OCR 結果取得開立日期（YYYY-MM-DD）；沒有可信的就回傳空字串。
+
+    period 是期別（例如 "10912"）。年份直接用期別的年；月份必須是期別的兩個月之一，
+    而且日期合理（_valid_date）才採用。期別是印刷的，比手寫的日期可信。
+    上下可能會裁到相鄰的行，所以從最靠近小圖垂直中心的那一行開始看。
+    """
+    roc_year, end_month = int(period[:3]), int(period[3:])
+    lines = Doc(items).lines
+    lines.sort(key=lambda line: abs(sum(it["y0"] + it["y1"] for it in line) / (2 * len(line)) - crop_height / 2))
+    for line in lines:
+        month_day = parse_month_day(" ".join(it["t"] for it in line), roc_year)
+        if month_day and month_day[0] in (end_month - 1, end_month) and _valid_date(roc_year + 1911, *month_day):
+            return f"{roc_year + 1911}-{month_day[0]:02d}-{month_day[1]:02d}"
+    return ""
+
+
+def needs_date_crop(fields: dict, engine: str) -> bool:
+    """要不要裁切日期重新辨識：手開發票、沒讀到日期，而且已經知道期別（沒有期別就沒辦法檢查月份）。"""
+    return (engine in DATE_CROP_ENGINES and fields["invoiceType"] in DATE_CROP_TYPES
+            and not fields["invoiceDate"] and bool(fields["invoicePeriod"]))
+
+
+# ================================================================ 7. 主流程與指令
 
 def extract_image(img, engine: str) -> tuple[dict, dict]:
     """對一張圖片（PIL.Image，已轉正）擷取欄位。全程在記憶體，不寫任何檔案。
@@ -955,14 +1080,15 @@ def extract_image(img, engine: str) -> tuple[dict, dict]:
         時間（秒）：
             model_load_s  這次呼叫花在載入模型的時間。模型只載入一次，已載入過就是 0
             barcode_s     條碼掃描
-            ocr_s         OCR 辨識（整張圖 + 裁切的號碼小圖）
+            ocr_s         OCR 辨識（整張圖 + 裁切的號碼、日期小圖）
             rules_s       規則擷取與裁切前處理
             total_s       以上合計
 
-    三個階段：
+    四個階段：
         ① 掃條碼；是電子發票而且 QR Code 解得出來，就直接得到結果（不需要 OCR，也不必載入模型）
         ② 其餘的做 OCR、套規則（只讀到一維條碼的電子發票，用 OCR 文字補日期與賣方統編）
         ③ 號碼只讀到字軌的，裁切後再 OCR 一次
+        ④ 二聯式、三聯式發票沒讀到開立日期的，裁切日期那一行再 OCR 一次
     """
     timing = {"model_load_s": 0.0, "barcode_s": 0.0, "ocr_s": 0.0, "rules_s": 0.0, "total_s": 0.0}
     start = time.perf_counter()
@@ -1007,6 +1133,16 @@ def extract_image(img, engine: str) -> tuple[dict, dict]:
             # 號碼確定後要重新挑一次賣方統編：第 ② 階段挑統編時還不知道號碼，
             # 沒辦法把「號碼的 8 碼數字」排除，有可能誤把它當成統編
             fields["sellerBan"] = find_seller_ban(Doc(items), fields["invoiceType"], number)
+
+    # ---- ④ 手開發票沒讀到開立日期：裁切後重新辨識 ----
+    if needs_date_crop(fields, engine):
+        anchor = find_date_anchor(Doc(items))
+        crop = make_date_crop(img, anchor) if anchor else None
+        if crop:
+            # EasyOCR、PaddleOCR 要用 crop=True，否則很寬的小圖會被縮小，剛放大的就白費了。
+            # Apple Vision 不縮圖，用跟整張圖相同的設定（量成績時就是這樣設定的）
+            crop_items = timed("ocr_s", lambda: run_ocr(engine, crop, crop=engine != "apple"))
+            fields["invoiceDate"] = date_from_crop(crop_items, crop.height, fields["invoicePeriod"])
     return finish(fields, "ocr")
 
 
