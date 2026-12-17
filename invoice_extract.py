@@ -42,7 +42,16 @@
            │     手開發票的號碼印在斜線網底上，整張圖 OCR 時常讀不到。
            │     → 把字軌右邊的號碼框裁切、放大、去網底，再 OCR 一次（make_number_crops）
            │
-           └─④ 二聯式、三聯式發票沒讀到開立日期？（手寫的月、日常讀不出來）
+           ├─④ 收銀機、電子計算機發票還是沒有號碼？（字軌讀錯或漏了一個字母）
+           │     → 把號碼那一整行裁下來、放大 2 倍，用同一個引擎再 OCR 一次（make_line_crop）
+           │
+           ├─⑤ 還是沒有號碼？字軌可能剛好是 NO、EL、AX、TE、ID（前面都當成「編號」「電話」跳過）
+           │     → 在第一次讀到的文字裡找這 5 組字母加 8 碼，不像標籤才採用（label_like_number）
+           │
+           ├─⑥ 還是沒有號碼，但有單獨的 NO、EL、AX、TE、ID？
+           │     → 跟 ③ 一樣，裁切右邊的號碼框再 OCR 一次（find_label_like_track）
+           │
+           └─⑦ 二聯式、三聯式發票沒讀到開立日期？（手寫的月、日常讀不出來）
                  → 從「中華民國」的「國」字右邊裁到圖片最右邊，用同一個引擎再 OCR 一次（make_date_crop）
 
 程式結構
@@ -51,7 +60,9 @@
     2. 文字整理         norm()、Doc：把 OCR 結果整理成規則好處理的形式
     3. 欄位規則         find_*()：每個欄位一個函式，規則與理由寫在各函式的說明裡
     4. 電子發票條碼     extract_from_barcodes()、fill_from_ocr()
-    5. 號碼裁切重辨識   make_number_crops()、number_from_crops()
+    5. 號碼沒讀到的補救 make_number_crops()、number_from_crops()          裁字軌右邊
+                        find_number_line()、make_line_crop()、number_from_line()  號碼那一行重讀
+                        label_like_number()、find_label_like_track()  NO、EL 這類字軌
     6. 日期裁切重辨識   find_date_anchor()、make_date_crop()、date_from_crop()
     7. 主流程與指令     extract_image()、cmd_extract / cmd_eval / cmd_dump
 
@@ -355,6 +366,8 @@ NUMBER_RE = re.compile(r"(?<![A-Za-z])([A-Z]{2})[-:.]?(\d{8})(?!\d)")
 
 # 長得像字軌、但其實不是的兩個字母：
 #   NO → 「NO:42099567」是統編        EL / TE → TEL        AX → FAX        ID → 各種編號
+# 但也查不到規定說字軌不會配到這 5 組，所以只是「先跳過」：其他方法都找不到號碼時，
+# 才由 label_like_number()、find_label_like_track() 用比較嚴格的條件回頭找。
 NOT_TRACK = {"NO", "EL", "AX", "TE", "ID"}
 
 
@@ -635,7 +648,7 @@ def ban_valid(s: str) -> bool:
         - 第 7 碼是 7 時，總和加 1 後能被 5 整除也算正確（第 7 碼 7×4=28，2+8=10，可視為 1 或 0）
 
     用途：一張發票上有很多 8 碼數字（電話、序號、買受人統編…），檢查碼可以濾掉大部分不是統編的。
-    但電話號碼有大約 1/5 的機率剛好通過，所以還要搭配 find_seller_ban 裡的其他條件。
+    但其他 8 碼數字（例如電話號碼）有大約 1/5 的機率剛好通過，所以還要搭配 find_seller_ban 裡的其他條件。
     """
     # divmod(乘積, 10) 得到 (十位數, 個位數)，sum 把兩者相加
     total = sum(sum(divmod(int(c) * w, 10)) for c, w in zip(s, [1, 2, 1, 2, 1, 2, 4, 1]))
@@ -659,8 +672,11 @@ def find_seller_ban(doc: Doc, inv_type: str, number: str) -> str:
     為什麼用評分：發票上的 8 碼數字很多（賣方統編、買受人統編、電話、序號），
     沒有單一條件能分辨，所以把幾個線索加起來。
 
+    必要條件
+        通過統編檢查碼（ban_valid）。沒通過就一定不是統編，前面有「統編」這類標籤也不收。
+        （例如 EasyOCR 把字軌讀成「#」，「#12345678」的「#」看起來就像統編的標籤。）
+    起始分數 3 分
     加分
-        +3  通過統編檢查碼（ban_valid）
         +2  前面有「統編／編號／NO／賣方／#／$」
         +3  位在「統一發票專用章」字樣的下方 = 在賣方的印章裡
             （只用在手開發票和電子計算機發票；收銀機發票沒有這種版面）
@@ -711,7 +727,7 @@ def find_seller_ban(doc: Doc, inv_type: str, number: str) -> str:
         # 獨立的 8 碼數字：前後都不是數字
         for m in re.finditer(r"(?<!\d)\d{8}(?!\d)", text):
             ban = m.group()
-            if ban == inv_digits:
+            if ban == inv_digits or not ban_valid(ban):
                 continue
 
             # before = 這串數字前面的文字，用來判斷它是統編還是電話
@@ -723,7 +739,7 @@ def find_seller_ban(doc: Doc, inv_type: str, number: str) -> str:
                 idx = line.index(it)
                 before = line[idx - 1]["t"] if idx > 0 else ""
 
-            score = 3 if ban_valid(ban) else 0
+            score = 3
             if BAN_LABEL_BEFORE.search(before):
                 score += 2
             if PHONE_BEFORE.search(before):
@@ -949,6 +965,147 @@ def number_from_crops(track_text: str, crop_results: list[list[dict]]) -> str:
     return ""
 
 
+# ---------------------------------------------------------------- 號碼那一行放大重讀
+#
+# 收銀機發票的號碼是點陣字，8 碼數字常讀得到，字軌卻讀錯或漏一個字母
+# （「QK12345678」讀成「aK12345678」），格式不對就當成沒讀到。
+# 補救：把那一整行裁下來放大，用同一個引擎再讀一次。已經讀到號碼的不重讀，所以不會把對的改錯。
+
+# 只用在這兩種發票。手開發票的號碼印在網底上，要靠 make_number_crops 去網底
+LINE_REREAD_TYPES = {"收銀機統一發票", "電子計算機統一發票"}
+
+LINE_REREAD_SCALE = 2  # 放大倍數。收銀機發票 10 張（Apple Vision）：1、1.5、2、3 倍各對 6、7、8、7 張
+
+# 字軌讀錯的號碼：獨立的 8 碼數字，前面緊接 1～3 個英數字（其中至少一個是英文字母，另外檢查）
+LINE_CANDIDATE = re.compile(r"(?P<prefix>[A-Za-z0-9]{0,3})(?P<digits>\d{8})(?!\d)")
+
+# 前面是這些標籤的 8 碼數字不是發票號碼。\w{0,2} 容許標籤和數字之間夾一兩個雜訊字元
+LINE_LABEL_BEFORE = re.compile(r"(TEL|FAX|電話|傳真|統編|編號|NO)[:.]?\w{0,2}$", re.I)
+
+# 像西元日期的 8 碼數字，例如「20261005」
+DATE_LIKE = re.compile(r"(19|20)\d\d(0[1-9]|1[0-2])[0-3]\d$")
+
+
+def find_number_line(doc: Doc, track: dict | None, seller_ban: str) -> list[dict] | None:
+    """找發票號碼在哪一行，回傳那一行的文字框；找不到回傳 None。
+
+    1. 已經讀到字軌：直接用含有字軌的那一行
+    2. 沒有字軌：由上往下找「英文字母 + 8 碼數字」，例如「N12345678」「P212345678」。
+       跳過賣方統編、像日期的數字，以及前面是電話、傳真、統編、編號的
+    """
+    if track:
+        for line, text in zip(doc.lines, doc.line_text):
+            if track["t"] in text:
+                return line
+    for line, text in zip(doc.lines, doc.line_text):
+        for m in LINE_CANDIDATE.finditer(text):
+            digits, before = m["digits"], text[:m.start("digits")]
+            if not re.search(r"[A-Za-z]", m["prefix"]):
+                continue
+            if digits == seller_ban or DATE_LIKE.match(digits):
+                continue
+            if PHONE_BEFORE.search(before) or BAN_LABEL_BEFORE.search(before) or LINE_LABEL_BEFORE.search(before):
+                continue
+            return line
+    return None
+
+
+def make_line_crop(img, line: list[dict]):
+    """裁下號碼那一行並放大，回傳 PIL.Image。小圖只存在記憶體裡，不寫檔。
+
+    左右取整張圖的寬度；上下以含有 4 碼以上數字的文字框為準，各多留一個字高。
+    （同一行可能有別的字，框的高度不一樣；沒有這種框就用整行）
+    """
+    from PIL import Image
+
+    boxes = [it for it in line if re.search(r"\d{4}", it["t"])] or line
+    top, bottom = min(it["y0"] for it in boxes), max(it["y1"] for it in boxes)
+    h = bottom - top
+    crop = img.crop((0, max(int(top - h), 0), img.width, min(int(bottom + h), img.height)))
+    return crop.resize((crop.width * LINE_REREAD_SCALE, crop.height * LINE_REREAD_SCALE), Image.BICUBIC)
+
+
+def number_from_line(items: list[dict], crop_height: int, seller_ban: str) -> str:
+    """從號碼那一行的 OCR 結果取得發票號碼；沒有可信的就回傳空字串。
+
+    上下可能會裁到相鄰的行，所以從最靠近小圖垂直中心的那一行開始看。
+    先找一般的字軌；都沒有，才找 NO、EL、AX、TE、ID 開頭的（label_like_number）。
+    """
+    doc = Doc(items)
+
+    def distance(line: list[dict]) -> float:
+        return abs(sum(it["y0"] + it["y1"] for it in line) / (2 * len(line)) - crop_height / 2)
+
+    texts = ["".join(it["t"] for it in line) for line in sorted(doc.lines, key=distance)]
+    for text in texts:
+        for m in NUMBER_RE.finditer(text):
+            if m.group(1) not in NOT_TRACK:
+                return f"{m.group(1)}-{m.group(2)}"
+    return label_like_number(texts, seller_ban)
+
+
+# ---------------------------------------------------------------- 字軌剛好是 NO、EL、AX、TE、ID
+#
+# 這 5 組字母多半是標籤（「NO:」「TEL:」「FAX:」），所以前面的規則一律跳過。
+# 其他方法都找不到號碼時，才回頭找；條件比一般字軌嚴格，目的是不要把統編、電話、編號當成發票號碼。
+
+_LABEL_LIKE = "|".join(sorted(NOT_TRACK))
+
+# 字母和 8 碼數字直接相連，或中間是「-」。冒號、句點不收：那是標籤的寫法（「NO:42099567」）
+LABEL_LIKE_NUMBER_RE = re.compile(rf"(?<![A-Za-z])({_LABEL_LIKE})-?(\d{{8}})(?!\d)")
+
+# 字母前面是這些字樣，代表它是標籤的一部分（「機號NO12345678」）；
+# 另外也用 PHONE_BEFORE、BAN_LABEL_BEFORE 檢查，見 _after_label()
+LABEL_WORD_BEFORE = re.compile(r"(TEL|FAX|電話|傳真|統編|統一編號|編號|機號)[:.]?$", re.I)
+
+
+def _after_label(before: str) -> bool:
+    """before（字母前面的文字）的結尾是不是電話、統編、機號這類標籤。"""
+    return bool(PHONE_BEFORE.search(before) or BAN_LABEL_BEFORE.search(before) or LABEL_WORD_BEFORE.search(before))
+
+
+def _digits_ok(digits: str, seller_ban: str) -> bool:
+    """這 5 組字母後面的 8 碼數字，不能是賣方統編，也不能像日期。"""
+    return digits != seller_ban and not DATE_LIKE.match(digits)
+
+
+def label_like_number(texts: list[str], seller_ban: str) -> str:
+    """逐行找「NO、EL、AX、TE、ID + 8 碼數字」，4 個條件都通過才回傳號碼，否則回傳空字串：
+
+    1. 字母和數字直接相連，或中間是「-」
+    2. 8 碼不等於賣方統編
+    3. 字母前面不是電話、傳真、統編、編號、機號、賣方這類標籤
+    4. 8 碼不像日期
+    """
+    for text in texts:
+        for m in LABEL_LIKE_NUMBER_RE.finditer(text):
+            if not _after_label(text[:m.start()]) and _digits_ok(m.group(2), seller_ban):
+                return f"{m.group(1)}-{m.group(2)}"
+    return ""
+
+
+def find_label_like_track(doc: Doc) -> dict | None:
+    """找單獨的 NO、EL、AX、TE、ID（後面的數字沒讀到），回傳字軌文字框；找不到回傳 None。
+
+    條件：文字框剛好是這兩個字母，或黏在別的字後面（「9-10月份NO」）；位在文字範圍的上方 40%；
+    同一行的右邊不是緊接冒號、句點或數字（已經讀到數字的由 label_like_number 判斷）；前面不是標籤。
+    """
+    for line in doc.lines:
+        for i, it in enumerate(line):
+            m = re.search(rf"(?<![A-Za-z])({_LABEL_LIKE})$", it["t"])
+            if not m or doc.rel_y(it) >= 0.4:
+                continue
+            after = "".join(x["t"] for x in line[i + 1:])
+            before = "".join(x["t"] for x in line[:i]) + it["t"][:m.start()]
+            if re.match(r"[:.\d]", after) or _after_label(before):
+                continue
+            if len(it["t"]) == 2:
+                return it
+            # 黏在別的字後面：跟 find_number 的情況三一樣，估計字軌的位置
+            return {**it, "t": m.group(1), "x0": int(it["x1"] - 1.3 * (it["y1"] - it["y0"]))}
+    return None
+
+
 # ================================================================ 6. 日期裁切重辨識
 #
 # 手開發票的月、日是手寫的，整張圖做 OCR 時常讀不到；但同一行印刷的「中華民國109年」通常讀得到。
@@ -1084,11 +1241,14 @@ def extract_image(img, engine: str) -> tuple[dict, dict]:
             rules_s       規則擷取與裁切前處理
             total_s       以上合計
 
-    四個階段：
+    七個階段（③～⑥ 都是找發票號碼：前一個階段沒讀到，才做下一個）：
         ① 掃條碼；是電子發票而且 QR Code 解得出來，就直接得到結果（不需要 OCR，也不必載入模型）
         ② 其餘的做 OCR、套規則（只讀到一維條碼的電子發票，用 OCR 文字補日期與賣方統編）
         ③ 號碼只讀到字軌的，裁切後再 OCR 一次
-        ④ 二聯式、三聯式發票沒讀到開立日期的，裁切日期那一行再 OCR 一次
+        ④ 收銀機、電子計算機發票：號碼那一行裁切放大，再 OCR 一次
+        ⑤ 在第一次讀到的文字裡，找 NO、EL、AX、TE、ID 加 8 碼的號碼（不 OCR）
+        ⑥ 只讀到單獨的 NO、EL、AX、TE、ID：跟 ③ 一樣，裁切後再 OCR 一次
+        ⑦ 二聯式、三聯式發票沒讀到開立日期的，裁切日期那一行再 OCR 一次
     """
     timing = {"model_load_s": 0.0, "barcode_s": 0.0, "ocr_s": 0.0, "rules_s": 0.0, "total_s": 0.0}
     start = time.perf_counter()
@@ -1122,21 +1282,54 @@ def extract_image(img, engine: str) -> tuple[dict, dict]:
         return finish(fields, "barcode+ocr" if fill_from_ocr(fields, items) else "barcode")
 
     fields, track = extract_from_ocr(items)
+    doc = Doc(items)
+
+    def set_number(number: str) -> None:
+        """填入發票號碼，並重新挑一次賣方統編：第 ② 階段挑統編時還不知道號碼，
+        沒辦法把「號碼的 8 碼數字」排除，有可能誤把它當成統編。"""
+        fields["invoiceNumber"] = number
+        fields["sellerBan"] = find_seller_ban(doc, fields["invoiceType"], number)
+
+    def read_right_of(track_item: dict) -> str:
+        """裁切字軌右邊的號碼框（4 種前處理的小圖，都在記憶體裡），再 OCR 一次。"""
+        crop_results = [timed("ocr_s", lambda c=c: run_ocr(engine, c, crop=True))
+                        for c in make_number_crops(img, track_item)]
+        return number_from_crops(track_item["t"], crop_results)
 
     # ---- ③ 號碼只讀到字軌：裁切後重新辨識 ----
     if track:
-        crops = make_number_crops(img, track)  # 4 張小圖（4 種前處理），都在記憶體裡
-        crop_results = [timed("ocr_s", lambda c=c: run_ocr(engine, c, crop=True)) for c in crops]
-        number = number_from_crops(track["t"], crop_results)
+        number = read_right_of(track)
         if number:
-            fields["invoiceNumber"] = number
-            # 號碼確定後要重新挑一次賣方統編：第 ② 階段挑統編時還不知道號碼，
-            # 沒辦法把「號碼的 8 碼數字」排除，有可能誤把它當成統編
-            fields["sellerBan"] = find_seller_ban(Doc(items), fields["invoiceType"], number)
+            set_number(number)
 
-    # ---- ④ 手開發票沒讀到開立日期：裁切後重新辨識 ----
+    # ---- ④ 收銀機、電子計算機發票還是沒有號碼：號碼那一行放大重讀 ----
+    if not fields["invoiceNumber"] and fields["invoiceType"] in LINE_REREAD_TYPES:
+        line = find_number_line(doc, track, fields["sellerBan"])
+        if line:
+            crop = make_line_crop(img, line)
+            # EasyOCR、PaddleOCR 要用 crop=True，否則很寬的小圖會被縮小，剛放大的就白費了。
+            # Apple Vision 不縮圖，用跟整張圖相同的設定（量成績時就是這樣設定的）
+            line_items = timed("ocr_s", lambda: run_ocr(engine, crop, crop=engine != "apple"))
+            number = number_from_line(line_items, crop.height, fields["sellerBan"])
+            if number:
+                set_number(number)
+
+    # ---- ⑤ 還是沒有號碼：字軌可能是 NO、EL、AX、TE、ID，回頭找第一次讀到的文字 ----
+    if not fields["invoiceNumber"]:
+        number = label_like_number(doc.line_text, fields["sellerBan"])
+        if number:
+            set_number(number)
+
+    # ---- ⑥ 還是沒有號碼，但有單獨的 NO、EL、AX、TE、ID：裁切後重新辨識 ----
+    if not fields["invoiceNumber"]:
+        label_track = find_label_like_track(doc)
+        number = read_right_of(label_track) if label_track else ""
+        if number and _digits_ok(number[3:], fields["sellerBan"]):
+            set_number(number)
+
+    # ---- ⑦ 手開發票沒讀到開立日期：裁切後重新辨識 ----
     if needs_date_crop(fields, engine):
-        anchor = find_date_anchor(Doc(items))
+        anchor = find_date_anchor(doc)
         crop = make_date_crop(img, anchor) if anchor else None
         if crop:
             # EasyOCR、PaddleOCR 要用 crop=True，否則很寬的小圖會被縮小，剛放大的就白費了。
