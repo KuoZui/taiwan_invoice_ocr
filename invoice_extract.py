@@ -37,6 +37,7 @@
      └─② 沒有電子發票條碼 → OCR（三個引擎擇一）
            → 把 OCR 結果整理成 Doc（正規化文字 + 座標 + 分行）
            → find_type / find_number / find_period / find_date / find_seller_ban 各自擷取一個欄位
+           │   電子計算機發票的日期沒對齊印刷的「中華民國　年　月　日」時，改用位置找（find_label_date）
            │
            ├─③ 發票號碼只讀到字軌（兩個英文字母）、沒讀到 8 碼數字？
            │     手開發票的號碼印在斜線網底上，整張圖 OCR 時常讀不到。
@@ -51,19 +52,31 @@
            ├─⑥ 還是沒有號碼，但有單獨的 NO、EL、AX、TE、ID？
            │     → 跟 ③ 一樣，裁切右邊的號碼框再 OCR 一次（find_label_like_track）
            │
-           └─⑦ 二聯式、三聯式發票沒讀到開立日期？（手寫的月、日常讀不出來）
-                 → 從「中華民國」的「國」字右邊裁到圖片最右邊，用同一個引擎再 OCR 一次（make_date_crop）
+           ├─⑦ 二聯式、三聯式發票沒讀到開立日期？（手寫的月、日常讀不出來）
+           │     → 從「中華民國」的「國」字右邊裁到圖片最右邊，用同一個引擎再 OCR 一次（make_date_crop）
+           │
+           └─⑧ 電子計算機發票沒讀到開立日期？（年月日的數字印得小，整張圖只讀到一部分）
+                 → 把「中華民國」右邊那一塊裁切放大，用同一個引擎再 OCR 一次（make_label_crop）
+
+開立日期與期別「不確定就留空白」
+--------------------------------
+    - 民國寫法的日期要有佐證才採用：緊接在「（中華民）國」後面，或落在發票上印的期別內。
+      只是長得像日期的不算（底部核准函的「…稽徵處83年3月4日…號函核准開立」就是這種）。
+    - 核准函的日期另外用前後文擋掉（in_approval）。
+    - 電子計算機發票沒有印期別，期別由開立日期推算；日期留空白時，期別也是空白。
 
 程式結構
 --------
     1. OCR 呼叫與快取   run_ocr()、run_barcode()：透過 engines.py 在同一個行程裡呼叫引擎
     2. 文字整理         norm()、Doc：把 OCR 結果整理成規則好處理的形式
     3. 欄位規則         find_*()：每個欄位一個函式，規則與理由寫在各函式的說明裡
+                        find_label_date()：電子計算機發票的日期，用「中華民國」標籤的位置找
     4. 電子發票條碼     extract_from_barcodes()、fill_from_ocr()
     5. 號碼沒讀到的補救 make_number_crops()、number_from_crops()          裁字軌右邊
                         find_number_line()、make_line_crop()、number_from_line()  號碼那一行重讀
                         label_like_number()、find_label_like_track()  NO、EL 這類字軌
-    6. 日期裁切重辨識   find_date_anchor()、make_date_crop()、date_from_crop()
+    6. 日期裁切重辨識   find_date_anchor()、make_date_crop()、date_from_crop()      手開發票
+                        make_label_crop()、label_date_from_crop()                  電子計算機發票
     7. 主流程與指令     extract_image()、cmd_extract / cmd_eval / cmd_dump
 
 資料怎麼傳遞
@@ -284,7 +297,9 @@ class Doc:
 
     屬性：
         items      文字框清單。每個文字框是一個 dict：
-                     t      正規化後的文字
+                     t      正規化後的文字（空白都移掉了）
+                     s      同樣的文字，但保留字與字之間的空白（連續空白併成一個）。
+                            只有要靠空白分辨數字的規則才用，例如「107 10 5」是三組數字
                      box    原始的四角座標
                      x0,x1  左、右邊界       y0,y1  上、下邊界（y 越大越下面）
                      line   這個文字框屬於第幾行（lines 的索引）
@@ -305,7 +320,8 @@ class Doc:
                 continue
             xs = [p[0] for p in r["box"]]
             ys = [p[1] for p in r["box"]]
-            self.items.append({"t": t, "box": r["box"], "x0": min(xs), "x1": max(xs),
+            spaced = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", r["text"])).strip()
+            self.items.append({"t": t, "s": spaced, "box": r["box"], "x0": min(xs), "x1": max(xs),
                                "y0": min(ys), "y1": max(ys)})
         self.lines = group_lines(self.items)
         for i, line in enumerate(self.lines):
@@ -337,6 +353,9 @@ def find_type(doc: Doc) -> str:
     - 收銀機發票的標題常寫「收銀機統一發票（三聯式 收執聯）」，同時含有「收銀機」和「三聯式」，
       所以「收銀機」要排在「三聯式」前面。
     - 電子計算機發票上也有「買受人註記欄」，所以「電子計算機」要排在備用關鍵字「註記欄」前面。
+    - 「檢查號碼」是電子計算機發票才有的欄位（手開、收銀機發票沒有）。有些電子計算機發票沒有印標題，
+      或標題沒被讀到，就靠它判斷；同樣要排在「註記欄」「扣抵聯」前面。
+      用「查號碼」比對：「檢」常被讀成簡體的「检」。
     """
     # 把所有行接成一個字串，關鍵字被切在兩個文字框（「電子計算」「機」）也比對得到
     text = doc.flat.replace("\n", "")
@@ -346,7 +365,9 @@ def find_type(doc: Doc) -> str:
         ("電子計算機", "電子計算機統一發票"),
         ("三聯式", "三聯式發票"),
         ("二聯式", "二聯式發票"),
-        # 以下是標題被 OCR 讀錯時的備用判斷：手開發票中只有三聯式有「買受人註記欄」與「扣抵聯」
+        # 以下是沒有標題、或標題被 OCR 讀錯時的備用判斷
+        ("查號碼", "電子計算機統一發票"),   # 「檢查號碼」欄
+        # 手開發票中只有三聯式有「買受人註記欄」與「扣抵聯」
         ("註記欄", "三聯式發票"),
         ("扣抵聯", "三聯式發票"),
     ]:
@@ -460,6 +481,30 @@ def cn_end_month(s: str) -> int | None:
     return None
 
 
+# 稽徵機關核准使用這種發票的函文日期，不是開立日期。電子計算機發票的下方（總計的下面）常印著：
+#     本發票係依據台北市稅捐稽徵處83年3月4日北市稽工甲字第12345號函核准開立
+#     核准日期:104年11月26日
+# 這種日期的「前面」是機關名稱或「核准」，「後面」接著文號。兩邊各列了幾個線索，有一個就算：
+# OCR 常把其中幾個字讀錯（稽微處、磁徵所、字茆12345、核冻使用），只靠一個詞會漏掉。
+#   前面 12 個字內：核准、核定、稽（稽徵處／稽徵所）、稅捐、國稅（「稅」有兩種寫法）
+#   後面 30 個字內：「字」後面接 4 碼以上數字（字第12345）、號函、函核（號函核准）
+APPROVAL_BEFORE = re.compile(r"核准|核定|稽|[稅税]捐|國[稅税]")
+APPROVAL_AFTER = re.compile(r"字\D{0,2}\d{4,}|號函|函核")
+
+
+def in_approval(flat: str, start: int, end: int) -> bool:
+    """flat[start:end] 這個日期是不是「核准函的日期」。flat 是 Doc.flat（每行用換行符號隔開）。
+
+    前後文都只看同一行，免得被上一行、下一行不相干的字影響。
+    例外：「核准」可以在上一行的結尾（「核准日期:」和日期被分成兩行），所以往前 6 個字不管換行。
+    """
+    before = flat[max(start - 12, 0):start]
+    line_end = flat.find("\n", end)
+    after = flat[end:min(end + 30, line_end if line_end >= 0 else len(flat))]
+    return bool(APPROVAL_BEFORE.search(before.rsplit("\n", 1)[-1]) or "核准" in before[-6:]
+                or APPROVAL_AFTER.search(after))
+
+
 def roc_year_hint(doc: Doc) -> int | None:
     """從整份文字找出民國年（只要年，不管月、日）。
 
@@ -468,13 +513,13 @@ def roc_year_hint(doc: Doc) -> int | None:
 
     先找前面有「民國」的（最可靠），找不到再找任何「數字 + 年」。
         民國(\\d{2,3})\\D?年   「民國109年」；\\D? 容許中間夾一個雜訊字元（OCR 讀成「113-年」）
-    跳過前面有「核准」的：「核准日期：104年11月」是稽徵機關核准的日期，不是這張發票的年份。
+    跳過核准函的日期（in_approval）：那是稽徵機關核准的日期，不是這張發票的年份。
     """
     for pattern in (r"民國(\d{2,3})\D?年", r"(?<!\d)(\d{2,3})年"):
         for m in re.finditer(pattern, doc.flat):
             # 只有前面有「民國」時才做「07 → 107」的修正（見 _fix_roc_year）
             year = _fix_roc_year(m.group(1)) if "民國" in pattern else int(m.group(1))
-            if 80 <= year <= 150 and "核准" not in doc.flat[max(m.start() - 6, 0):m.start()]:
+            if 80 <= year <= 150 and not in_approval(doc.flat, m.start(), m.end()):
                 return year
     return None
 
@@ -563,17 +608,28 @@ def _fix_roc_year(s: str) -> int:
     return int(s) + 100 if len(s) == 2 and int(s) < 50 else int(s)
 
 
-def find_date(doc: Doc, period_hint: tuple[int | None, int | None]) -> tuple[int, int, int] | None:
+def find_date(doc: Doc, period_hint: tuple[int | None, int | None],
+              label_only: bool = False) -> tuple[int, int, int] | None:
     """開立日期，回傳西元 (年, 月, 日)；找不到回傳 None。
 
     period_hint 是 (期別的民國年, 期別的結束月份)，來自「不靠日期」先求出的期別，
     用來判斷日期合不合理；不知道的部分是 None。
+    label_only=True 用在電子計算機發票（見下方）。
 
     依序嘗試三種寫法，前面的找到就不看後面的：
         1. 民國寫法：「中華民國109年2月14日」「100年06月09日」（手開、電子計算機發票）
         2. 西元寫法：「2026-10-20」（收銀機發票）
         3. 民國短寫：「099-11-22」（部分收銀機發票）
     月、日不合理就視為沒讀到，不硬猜。
+
+    民國寫法要有佐證才採用，兩者至少有一個：
+        - 年份緊接在「國」後面（「中華民國」的日期欄）
+        - 年、月落在發票上印的期別內
+    都沒有的（例如核准函的「83年3月4日」、備註裡的日期）不採用，回傳 None。
+
+    label_only=True（電子計算機發票）：第 1 種寫法找不到時，改由「中華民國」標籤旁邊的數字組出日期
+    （find_label_date），而且不再試第 2、3 種寫法。這種發票的開立日期印在「中華民國　年　月　日」欄，
+    發票上其他的日期（訂單時間、列印時間，例如「104/04/14 07:14:36」）不是開立日期，不能拿來湊數。
     """
     p_year, p_month = period_hint
 
@@ -582,14 +638,14 @@ def find_date(doc: Doc, period_hint: tuple[int | None, int | None]) -> tuple[int
         return p_month is not None and m in (p_month - 1, p_month) and (p_year is None or y - 1911 == p_year)
 
     # ---- 1. 民國寫法 ----
-    # (民國)?        前面有沒有「民國」（有的話比較可信，加分用）
+    # ([國国])?      緊接在年份前面的「國」＝「中華民國」的最後一個字（「民」被讀錯也認得）
     # (\d{2,3})\D?年  民國年；\D? 容許夾一個雜訊字元
     # (\d{1,2})月(\d{1,2})[日曰]?  月、日；「日」常被讀成「曰」，也可能沒讀到
     # 一張發票可能有好幾個這種日期（備註、核准日期），所以每個候選都評分，取最高分。
     best = None  # (分數, (年, 月, 日))
-    for m in re.finditer(r"(民國)?(?<!\d)(\d{2,3})\D?年(\d{1,2})月(\d{1,2})[日曰]?", doc.flat):
-        # （驗證後補）前面 6 個字內有「核准」→ 是「核准日期」，不是開立日期
-        if "核准" in doc.flat[max(m.start() - 6, 0):m.start()]:
+    for m in re.finditer(r"([國国])?(?<!\d)(\d{2,3})\D?年(\d{1,2})月(\d{1,2})[日曰]?", doc.flat):
+        # 核准函的日期（「…稽徵處83年3月4日…字第12345號函核准開立」），不是開立日期
+        if in_approval(doc.flat, m.start(), m.end()):
             continue
         y, mo, d = _fix_roc_year(m.group(2)) + 1911, int(m.group(3)), int(m.group(4))
 
@@ -605,12 +661,18 @@ def find_date(doc: Doc, period_hint: tuple[int | None, int | None]) -> tuple[int
                 continue
         if not _valid_date(y, mo, d):
             continue
-        # 評分：前面有「民國」+2；落在期別內 +2。同分時保留先出現的（比較上面的）
+        # 評分：前面有「國」+2；落在期別內 +2。同分時保留先出現的（比較上面的）
         score = (2 if m.group(1) else 0) + (2 if in_period(y, mo) else 0)
+        # 兩個佐證都沒有（0 分）的不採用：發票上不相干的日期很多（核准函、交貨日、備註），
+        # 只是「長得像日期」不足以當成開立日期。寧可留空白。
+        if score == 0:
+            continue
         if best is None or score > best[0]:
             best = (score, (y, mo, d))
     if best:
         return best[1]
+    if label_only:
+        return find_label_date(doc)
 
     # ---- 2. 西元寫法：2026-10-20、2016/04/03 ----
     # 「日」的部分有兩種情況：
@@ -635,6 +697,122 @@ def find_date(doc: Doc, period_hint: tuple[int | None, int | None]) -> tuple[int
             if mo in (p_month - 1, p_month) and _valid_date(p_year + 1911, mo, d):
                 return p_year + 1911, mo, d
     return None
+
+
+# ---------------------------------------------------------------- 3-4b 「中華民國」標籤旁的日期
+#
+# 電子計算機發票的「中華民國　年　月　日」是預先印在紙上的，年月日的數字是之後用印表機打上去的，
+# 常常沒對齊：數字比標籤高或低半個字到一個字。OCR 結果分行時，標籤和數字就被分到不同的行，
+# 變成「中華民國日」一行、「1020905」在下一行，find_date() 的「民國N年N月N日」比對不到。
+# 這時底部核准函的日期（「…稽徵處81年11月16日…號函核准使用」）反而是唯一長得像日期的。
+#
+# 做法：不看分行，改看位置。以「國」字為基準，收集它右邊、上下一點五個字高以內的文字框，
+# 把這些框重新分成幾列，看哪一列「剛好只有一組日期」。
+
+# 只用在這種發票。手開發票的日期是手寫的，用位置找會把讀錯的字湊成日期
+# （實測三個引擎在 20 張手開發票上這樣找出 10 個日期，其中 6 個是錯的），由第 6 節的裁切重讀處理；
+# 收銀機發票沒有這種版面
+LABEL_DATE_TYPES = {"電子計算機統一發票"}
+LABEL_DATE_WIDTH = 12    # 往「國」字右邊找幾個字寬。樣本裡「日」字最遠在 10 個字寬的位置
+LABEL_DATE_HEIGHT = 1.5  # 往上、往下各找幾個字高。樣本裡數字最多偏了 0.9 個字高
+
+
+def _char_width(c: str) -> float:
+    """一個字佔的相對寬度：中文字算 1，數字、英文、符號算 0.55。用來估計字在文字框裡的位置。"""
+    return 1.0 if unicodedata.east_asian_width(c) in "WF" else 0.55
+
+
+def _skip_chars(spaced: str, n: int) -> str:
+    """spaced 是保留空白的文字（Doc 文字框的 s）；跳過前 n 個非空白字元，回傳剩下的部分。"""
+    for i, c in enumerate(spaced):
+        if n == 0:
+            return spaced[i:].strip()
+        if not c.isspace():
+            n -= 1
+    return ""
+
+
+def find_date_labels(doc: Doc) -> list[dict]:
+    """找出日期的「民國」標籤，由上到下回傳。核准函裡的「民國」不算。
+
+    每一筆：{"item": 標籤所在的文字框, "x": 「國」字的右緣, "yc": 垂直中心, "h": 一個字的大小,
+             "tail": 同一個文字框裡「國」後面的文字（保留空白，沒有就是空字串）}
+    OCR 只給整個框的座標，「國」的位置是估計的：依每個字的相對寬度分配框的寬度（_char_width）。
+    一個字的大小取「估計的字寬」和「框的高度」中較小的：字距很寬的標籤（「中　華　民　國」）
+    字寬會估得太大，框裡混了別的字時框高又會太大，取小的那個兩種情況都不會把範圍放得太寬。
+    """
+    labels = []
+    for it in doc.items:
+        k = it["t"].find("民國")
+        if k < 0:
+            continue
+        line = doc.lines[it["line"]]
+        start = sum(len(x["t"]) for x in line[:line.index(it)]) + k  # 「民國」在這一行文字裡的位置
+        if in_approval(doc.line_text[it["line"]], start, start + 2):
+            continue
+        unit = (it["x1"] - it["x0"]) / sum(map(_char_width, it["t"]))
+        labels.append({"item": it, "x": it["x0"] + unit * sum(map(_char_width, it["t"][:k + 2])),
+                       "yc": (it["y0"] + it["y1"]) / 2, "h": min(unit, it["y1"] - it["y0"]),
+                       "tail": _skip_chars(it["s"], k + 2)})
+    return sorted(labels, key=lambda a: a["yc"])
+
+
+def parse_date_row(text: str) -> tuple[int, int, int] | None:
+    """把標籤旁的一列文字解析成西元 (年, 月, 日)；這一列不是「剛好一組日期」就回傳 None。
+
+    text 是這一列的文字框用空白接起來的結果，數字之間的空白要留著。接受的寫法：
+        「104 04 15」「107 10 5」      三組數字（年 2～3 碼，月、日 1～2 碼）
+        「102/09/06」「102.9.6」       用 / . - 隔開
+        「104 年 04 月 15 日」         夾著印刷的年、月、日
+        「1020905」                    7 碼黏在一起：年 3 碼、月 2 碼、日 2 碼
+    除了數字、空白、分隔符號和「年月日」以外還有別的字，就不算：那是別的欄位
+    （例如下一列的顧客代號「A0123456」），不是日期。
+    """
+    text = re.sub(r"[年月日曰]", " ", text)
+    if re.search(r"[^\d\s/.\-]", text):
+        return None
+    nums = re.findall(r"\d+", text)
+    if len(nums) == 1 and len(nums[0]) == 7:
+        nums = [nums[0][:3], nums[0][3:5], nums[0][5:]]
+    if len(nums) != 3 or len(nums[0]) not in (2, 3) or len(nums[1]) > 2 or len(nums[2]) > 2:
+        return None
+    ymd = _fix_roc_year(nums[0]) + 1911, int(nums[1]), int(nums[2])
+    return ymd if _valid_date(*ymd) else None
+
+
+def row_dates(cells: list[dict]) -> set[tuple[int, int, int]]:
+    """把文字框（需要 s 和 box）依位置分成幾列，回傳其中「剛好是一組日期」的列解析出的日期。"""
+    dates = set()
+    for row in group_lines(cells):
+        ymd = parse_date_row(" ".join(c["s"] for c in row))
+        if ymd:
+            dates.add(ymd)
+    return dates
+
+
+def find_label_date(doc: Doc) -> tuple[int, int, int] | None:
+    """由「中華民國」標籤旁邊的數字組出開立日期，回傳西元 (年, 月, 日)；沒有或不確定就回傳 None。
+
+    對每個標籤（find_date_labels）：
+        1. 收集位置在「國」字右邊 LABEL_DATE_WIDTH 個字寬以內、
+           垂直中心離標籤不超過 LABEL_DATE_HEIGHT 個字高的文字框
+        2. 同一個框裡「國」後面的字（「中華民國102/09/06」的「102/09/06」）也算一個框
+        3. 這些框依位置分成幾列，每一列交給 parse_date_row()（row_dates）
+    所有標籤合起來「只找到一個日期」才採用（一張圖印了兩聯時，兩聯的日期相同，算一個）。
+    找到兩個不同的日期，代表有一個是別的東西，分不出來就都不採用。
+    """
+    found = set()
+    for label in find_date_labels(doc):
+        it, x, yc, h = label["item"], label["x"], label["yc"], label["h"]
+        # 左邊多收半個字寬：「國」的位置是估計的，數字的框可能比估計的位置早一點開始
+        cells = [o for o in doc.items
+                 if o is not it and x - 0.5 * h <= o["x0"] <= x + LABEL_DATE_WIDTH * h
+                 and abs((o["y0"] + o["y1"]) / 2 - yc) <= LABEL_DATE_HEIGHT * h]
+        if label["tail"]:
+            cells.append({"s": label["tail"],
+                          "box": [[x, it["y0"]], [it["x1"], it["y0"]], [it["x1"], it["y1"]], [x, it["y1"]]]})
+        found |= row_dates(cells)
+    return found.pop() if len(found) == 1 else None
 
 
 # ---------------------------------------------------------------- 3-5 賣方統一編號
@@ -785,7 +963,8 @@ def extract_from_ocr(items: list[dict]) -> tuple[dict, dict | None]:
     rough = find_period(doc, None)
     # 初步的期別求不出來時，至少把「民國年」當成提示交給 find_date
     hint = (int(rough[:3]), int(rough[3:])) if rough else (roc_year_hint(doc), None)
-    ymd = find_date(doc, hint)
+    # 電子計算機發票只採用「中華民國」日期欄的日期：數字沒跟印刷的標籤對齊時，改用位置找
+    ymd = find_date(doc, hint, label_only=inv_type in LABEL_DATE_TYPES)
     period = find_period(doc, ymd)
 
     fields = {
@@ -1137,9 +1316,6 @@ def find_date_anchor(doc: Doc) -> dict | None:
     - OCR 只給整個框的座標，字的位置是估計的：中文字寬算 1、數字與英文算 0.55，依比例分配框的寬度。
       中文印刷字接近正方形，所以字寬就當作字高；不用框的高度，因為框常被手寫的數字撐高。
     """
-    def char_width(c: str) -> float:
-        return 1.0 if unicodedata.east_asian_width(c) in "WF" else 0.55
-
     for pattern in (r"民國\d{2,3}年", r"國\D?\d{2,3}(?!\d)"):
         found = []
         for line, text in zip(doc.lines, doc.line_text):
@@ -1151,8 +1327,8 @@ def find_date_anchor(doc: Doc) -> dict | None:
                     if k < len(it["t"]):
                         break
                     k -= len(it["t"])
-                unit = (it["x1"] - it["x0"]) / sum(map(char_width, it["t"]))
-                found.append({"x": it["x0"] + unit * sum(map(char_width, it["t"][:k + 1])),
+                unit = (it["x1"] - it["x0"]) / sum(map(_char_width, it["t"]))
+                found.append({"x": it["x0"] + unit * sum(map(_char_width, it["t"][:k + 1])),
                               "yc": (it["y0"] + it["y1"]) / 2, "h": unit})
         if found:
             return min(found, key=lambda a: a["yc"])
@@ -1227,6 +1403,56 @@ def needs_date_crop(fields: dict, engine: str) -> bool:
             and not fields["invoiceDate"] and bool(fields["invoicePeriod"]))
 
 
+# ---------------------------------------------------------------- 電子計算機發票：標籤右邊裁切重讀
+#
+# 3-4b 的「看位置」要整張圖的 OCR 把年月日三組數字都讀到才行。數字印得小、又離標籤一段距離時，
+# 整張圖常只讀到其中一兩組（Apple Vision 讀電子計算機發票4：只有「107」「10」，沒有「5」）。
+# 補救：標籤的位置已經知道了，把「國」字右邊那一塊裁下來放大，用同一個引擎再辨識一次。
+
+# 哪些引擎要做這一步。電子計算機發票 6 張，這一步做了幾次、救回幾張：
+#     Apple Vision  做 1 次，救回 1 張（電子計算機發票4）
+#     EasyOCR       做 2 次，救回 0 張（每次多花約 0.5 秒）
+#     PaddleOCR     做 0 次（看位置就都找到了）
+# 不想讓某個引擎做這一步，從這裡拿掉即可。
+LABEL_CROP_ENGINES = {"apple", "easyocr", "paddle"}
+LABEL_CROP_SCALE = 2   # 放大倍數。Apple Vision 讀電子計算機發票4：1.5、2、3 倍裡只有 2 倍在兩種裁法下都讀對
+LABEL_CROP_MAX = 2     # 一張圖最多試幾個標籤（印了好幾聯時不必每一聯都重讀）
+
+
+def make_label_crop(img, label: dict):
+    """裁切「國」字右邊的日期區域並放大，回傳 PIL.Image；範圍是空的就回傳 None。
+
+    label 是 find_date_labels() 的一筆。範圍跟 find_label_date() 看的相同：往右 LABEL_DATE_WIDTH 個字寬；
+    上下多留 0.7 個字高，中心剛好在邊界上的文字框才不會被切到一半。小圖只存在記憶體裡，不寫檔。
+    """
+    from PIL import Image
+
+    h = label["h"]
+    half = (LABEL_DATE_HEIGHT + 0.7) * h
+    box = (max(int(label["x"]), 0), max(int(label["yc"] - half), 0),
+           min(int(label["x"] + LABEL_DATE_WIDTH * h), img.width), min(int(label["yc"] + half), img.height))
+    if box[2] <= box[0] or box[3] <= box[1]:
+        return None
+    crop = img.crop(box)
+    return crop.resize((crop.width * LABEL_CROP_SCALE, crop.height * LABEL_CROP_SCALE), Image.BICUBIC)
+
+
+def label_date_from_crop(items: list[dict]) -> tuple[int, int, int] | None:
+    """從標籤右邊小圖的 OCR 結果取得日期，回傳西元 (年, 月, 日)。
+
+    小圖上可能還有上一列、下一列的字，所以跟 find_label_date() 一樣逐列看：
+    剛好只有一列是日期才採用；沒有，或有兩個不同的日期，都回傳 None。
+    """
+    dates = row_dates(Doc(items).items)
+    return dates.pop() if len(dates) == 1 else None
+
+
+def needs_label_crop(fields: dict, engine: str) -> bool:
+    """要不要裁切標籤右邊重新辨識：電子計算機發票，而且還沒有開立日期。"""
+    return (engine in LABEL_CROP_ENGINES and fields["invoiceType"] in LABEL_DATE_TYPES
+            and not fields["invoiceDate"])
+
+
 # ================================================================ 7. 主流程與指令
 
 def extract_image(img, engine: str) -> tuple[dict, dict]:
@@ -1241,7 +1467,7 @@ def extract_image(img, engine: str) -> tuple[dict, dict]:
             rules_s       規則擷取與裁切前處理
             total_s       以上合計
 
-    七個階段（③～⑥ 都是找發票號碼：前一個階段沒讀到，才做下一個）：
+    八個階段（③～⑥ 都是找發票號碼：前一個階段沒讀到，才做下一個）：
         ① 掃條碼；是電子發票而且 QR Code 解得出來，就直接得到結果（不需要 OCR，也不必載入模型）
         ② 其餘的做 OCR、套規則（只讀到一維條碼的電子發票，用 OCR 文字補日期與賣方統編）
         ③ 號碼只讀到字軌的，裁切後再 OCR 一次
@@ -1249,6 +1475,7 @@ def extract_image(img, engine: str) -> tuple[dict, dict]:
         ⑤ 在第一次讀到的文字裡，找 NO、EL、AX、TE、ID 加 8 碼的號碼（不 OCR）
         ⑥ 只讀到單獨的 NO、EL、AX、TE、ID：跟 ③ 一樣，裁切後再 OCR 一次
         ⑦ 二聯式、三聯式發票沒讀到開立日期的，裁切日期那一行再 OCR 一次
+        ⑧ 電子計算機發票沒讀到開立日期的，裁切「中華民國」右邊再 OCR 一次
     """
     timing = {"model_load_s": 0.0, "barcode_s": 0.0, "ocr_s": 0.0, "rules_s": 0.0, "total_s": 0.0}
     start = time.perf_counter()
@@ -1336,6 +1563,20 @@ def extract_image(img, engine: str) -> tuple[dict, dict]:
             # Apple Vision 不縮圖，用跟整張圖相同的設定（量成績時就是這樣設定的）
             crop_items = timed("ocr_s", lambda: run_ocr(engine, crop, crop=engine != "apple"))
             fields["invoiceDate"] = date_from_crop(crop_items, crop.height, fields["invoicePeriod"])
+
+    # ---- ⑧ 電子計算機發票沒讀到開立日期：裁切「中華民國」右邊重新辨識 ----
+    if needs_label_crop(fields, engine):
+        for label in find_date_labels(doc)[:LABEL_CROP_MAX]:
+            crop = make_label_crop(img, label)
+            if not crop:
+                continue
+            crop_items = timed("ocr_s", lambda: run_ocr(engine, crop, crop=engine != "apple"))
+            ymd = label_date_from_crop(crop_items)
+            if ymd:
+                fields["invoiceDate"] = f"{ymd[0]:04d}-{ymd[1]:02d}-{ymd[2]:02d}"
+                # 這種發票沒有印期別，期別是由開立日期推算的，所以日期補上了期別也要跟著補
+                fields["invoicePeriod"] = find_period(doc, ymd)
+                break
     return finish(fields, "ocr")
 
 

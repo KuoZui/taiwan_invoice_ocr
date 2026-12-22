@@ -127,7 +127,8 @@ class TestFlow:
         assert fields["invoicePeriod"] == "10912"
         assert calls == [(engine, (2000, 1500), False), (engine, (1500, 340), engine != "apple")]
 
-    @pytest.mark.parametrize("title", ["收銀機統一發票", "電子計算機統一發票", "電子發票證明聯"])
+    # 電子計算機發票有自己的裁切重讀（標籤右邊），見 test_label_date.py
+    @pytest.mark.parametrize("title", ["收銀機統一發票", "電子發票證明聯"])
     def test_other_types_are_not_cropped(self, run, title):
         fields, calls = run(title)
         assert fields["invoiceDate"] == ""
