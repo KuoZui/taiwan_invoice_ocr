@@ -704,7 +704,7 @@ docker compose --profile api up --build api     # 只有 REST API
 
 ### 搬到另一台 Mac
 
-另一台 Mac 要先安裝並啟動 Docker Desktop。
+另一台 Mac 要先安裝並啟動 Docker Desktop 或 OrbStack。
 
 **做法一：在另一台 Mac 上建置。** 把專案資料夾複製過去，執行上面的 `docker build`。
 不必複製 `.venv`、`.ocr_cache`、`統一發票Samples`，它們不會進 image。
