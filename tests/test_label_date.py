@@ -110,6 +110,77 @@ class TestType:
         doc = ie.Doc([item("三聯式統一發票", 0, 0, 400, 50), item("買受人註記欄", 0, 100, 300, 150)])
         assert ie.find_type(doc) == "三聯式發票"
 
+    # 以下：由上往下，第一個出現類型標題的那一行決定類型
+    # 發票最上面的一行（期別）
+    HEAD = item("中華民國107年7-8月份", 100, 100, 600, 150)
+    # 收銀機發票的紙捲下方印著「電子發票　替你對獎」的宣傳方框
+    PROMO = [item("電子發票", 100, 1200, 500, 1260), item("替你對獎", 100, 1280, 500, 1340)]
+
+    @staticmethod
+    def other_text(y0, y1):
+        """發票以外的文字（例如黏貼憑證的表單），每 100 高一行，不含類型的字樣。"""
+        return [item("支出憑證黏存單用途說明", 100, y, 900, y + 50) for y in range(y0, y1, 100)]
+
+    def test_receipt_with_einvoice_promo_is_still_a_receipt(self):
+        doc = ie.Doc([self.HEAD, item("收銀機統一發票", 100, 160, 500, 210), *self.PROMO])
+        assert ie.find_type(doc) == "收銀機統一發票"
+
+    @pytest.mark.parametrize("title", ["收銀機統会發票", "收銀機統發票", "收銀機統更", "收銀機統", "收銀機"])
+    def test_partly_read_receipt_title(self, title):
+        # 標題讀錯或只讀到前半，只要有「收銀機」就認得
+        assert ie.find_type(ie.Doc([self.HEAD, item(title, 100, 160, 500, 210), *self.PROMO])) == "收銀機統一發票"
+
+    def test_other_text_above_the_invoice(self):
+        # 發票上方還拍到很多別的文字：標題落在整張圖的下半部，照樣認得
+        doc = ie.Doc([*self.other_text(-3000, 0), self.HEAD, item("收銀機統一發票", 100, 160, 500, 210), *self.PROMO])
+        assert ie.find_type(doc) == "收銀機統一發票"
+
+    def test_other_text_below_the_invoice(self):
+        # 發票下方還有很多別的文字：宣傳方框落在整張圖的上半部，也不會被當成標題
+        doc = ie.Doc([self.HEAD, item("收銀機統一發票", 100, 160, 500, 210), *self.PROMO, *self.other_text(1500, 4500)])
+        assert ie.find_type(doc) == "收銀機統一發票"
+
+    @pytest.mark.parametrize("title", [None, "收銀棧統"])
+    def test_receipt_title_not_read_is_taken_as_einvoice(self, title):
+        # 已知限制：標題沒讀到、或連「收銀機」都讀錯，第一個出現的類型字樣就是宣傳方框
+        items = [self.HEAD, *self.PROMO] + ([item(title, 100, 160, 500, 210)] if title else [])
+        assert ie.find_type(ie.Doc(items)) == "電子發票"
+
+    def test_einvoice_is_still_an_einvoice(self):
+        # 電子發票證明聯下面印著「收銀機」三個字（機號）
+        doc = ie.Doc([item("電子發票證明聯", 100, 100, 500, 150), item("收銀機:01", 100, 200, 400, 240)])
+        assert ie.find_type(doc) == "電子發票"
+
+    def test_first_title_wins_over_list_order(self):
+        # 「收銀機」在清單裡排在「電子計算機」前面，但標題是先出現的那一個
+        doc = ie.Doc([item("電子計算機統一發票", 100, 100, 600, 150), item("收銀機號:01", 100, 400, 400, 440)])
+        assert ie.find_type(doc) == "電子計算機統一發票"
+
+    def test_two_titles_on_one_line_follow_list_order(self):
+        # 同一行有兩個類型字樣時照清單的順序，跟左右位置無關
+        doc = ie.Doc([item("(三聯式)", 100, 100, 300, 150), item("收銀機統一發票", 320, 100, 800, 150)])
+        assert ie.find_type(doc) == "收銀機統一發票"
+
+    def test_title_split_into_two_boxes(self):
+        doc = ie.Doc([item("電子計算", 100, 100, 300, 150), item("機統一發票", 310, 100, 600, 150)])
+        assert ie.find_type(doc) == "電子計算機統一發票"
+
+    def test_title_split_into_two_lines(self):
+        # 標題被分成兩行：算在開頭的那一行，仍然比下面的「三聯式」早
+        doc = ie.Doc([item("電子計算", 100, 100, 300, 150), item("機統一發票", 100, 200, 400, 250),
+                      item("(三聯式)", 100, 300, 300, 350)])
+        assert ie.find_type(doc) == "電子計算機統一發票"
+
+    def test_clue_at_the_bottom_still_counts(self):
+        # 標題沒讀到；「第二聯：扣抵聯」印在最下面，備用線索不看位置
+        doc = ie.Doc([self.HEAD, item("第二聯:扣抵聯", 100, 1300, 400, 1340)])
+        assert ie.find_type(doc) == "三聯式發票"
+
+    def test_title_beats_clue_wherever_it_is(self):
+        # 備用線索在標題上面，還是以標題為準
+        doc = ie.Doc([item("買受人註記欄", 100, 100, 400, 150), item("電子計算機統一發票", 100, 300, 600, 350)])
+        assert ie.find_type(doc) == "電子計算機統一發票"
+
 
 @pytest.mark.parametrize("text, expected", [
     ("104 04 15", (2015, 4, 15)),

@@ -24,6 +24,7 @@
     python invoice_extract.py eval 統一發票Samples --split test      # 用標註答案計算準確率
     python invoice_extract.py dump 發票.jpg --engine easyocr         # 只看 OCR 原始文字（研究規則用）
 每個指令都會印出模型載入與辨識擷取花的時間（extract 印在 stderr，stdout 只有 JSON）。
+eval 除了時間的總計，還會印出各發票類型的小計。
 
 整體流程（對應 extract_image()）
 -------------------------------
@@ -98,6 +99,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import hashlib
 import io
 import json
@@ -346,32 +348,54 @@ class Doc:
 
 # ---------------------------------------------------------------- 3-1 發票類型
 
-def find_type(doc: Doc) -> str:
-    """發票類型：看整張發票的文字裡有沒有類型的關鍵字，由上往下第一個符合的就採用。
+# 類型的標題。同一行出現兩個時照這裡的順序：收銀機發票的標題常寫「收銀機統一發票（三聯式 收執聯）」，
+# 同時含有「收銀機」和「三聯式」，所以「收銀機」要排在「三聯式」前面。
+TYPE_TITLES = [
+    ("電子發票", "電子發票"),          # 「電子發票證明聯」。條碼解不出來才會走到 OCR 這條路
+    ("收銀機", "收銀機統一發票"),
+    ("電子計算機", "電子計算機統一發票"),
+    ("三聯式", "三聯式發票"),
+    ("二聯式", "二聯式發票"),
+]
 
-    清單的順序有意義：
-    - 收銀機發票的標題常寫「收銀機統一發票（三聯式 收執聯）」，同時含有「收銀機」和「三聯式」，
-      所以「收銀機」要排在「三聯式」前面。
-    - 電子計算機發票上也有「買受人註記欄」，所以「電子計算機」要排在備用關鍵字「註記欄」前面。
-    - 「檢查號碼」是電子計算機發票才有的欄位（手開、收銀機發票沒有）。有些電子計算機發票沒有印標題，
-      或標題沒被讀到，就靠它判斷；同樣要排在「註記欄」「扣抵聯」前面。
-      用「查號碼」比對：「檢」常被讀成簡體的「检」。
+# 沒有標題、或標題被 OCR 讀錯時的備用線索。這些是欄位名稱，不是標題，位置不固定
+# （例如印在最下面的「第二聯：扣抵聯」），所以不看位置，照這裡的順序比對：
+# - 「檢查號碼」是電子計算機發票才有的欄位（手開、收銀機發票沒有）。電子計算機發票上也有
+#   「買受人註記欄」，所以它要排在「註記欄」「扣抵聯」前面。
+#   用「查號碼」比對：「檢」常被讀成簡體的「检」。
+# - 手開發票中只有三聯式有「買受人註記欄」與「扣抵聯」。
+TYPE_CLUES = [
+    ("查號碼", "電子計算機統一發票"),
+    ("註記欄", "三聯式發票"),
+    ("扣抵聯", "三聯式發票"),
+]
+
+
+def find_type(doc: Doc) -> str:
+    """發票類型：由上往下，第一個出現類型標題（TYPE_TITLES）的那一行決定類型；整張都沒有標題才找備用線索（TYPE_CLUES）。
+
+    為什麼看「第一個出現的」而不是固定的優先順序：類型的標題印在發票的最上方，下面出現的類型字樣不是標題。
+    最常見的是 2015～2019 年的收銀機發票，紙捲下方預先印著「電子發票　替你對獎」的宣傳方框。
+    只比較先後、不看絕對位置，所以發票的上方或下方還拍到別的文字（例如黏貼憑證的表單）也不受影響。
     """
-    # 把所有行接成一個字串，關鍵字被切在兩個文字框（「電子計算」「機」）也比對得到
-    text = doc.flat.replace("\n", "")
-    for keyword, name in [
-        ("電子發票", "電子發票"),          # 「電子發票證明聯」。條碼解不出來才會走到 OCR 這條路
-        ("收銀機", "收銀機統一發票"),
-        ("電子計算機", "電子計算機統一發票"),
-        ("三聯式", "三聯式發票"),
-        ("二聯式", "二聯式發票"),
-        # 以下是沒有標題、或標題被 OCR 讀錯時的備用判斷
-        ("查號碼", "電子計算機統一發票"),   # 「檢查號碼」欄
-        # 手開發票中只有三聯式有「買受人註記欄」與「扣抵聯」
-        ("註記欄", "三聯式發票"),
-        ("扣抵聯", "三聯式發票"),
-    ]:
-        if keyword in text:
+    # 把各行接成一個字串來找，關鍵字被切在兩個文字框、甚至兩行（「電子計算」「機」）也比對得到
+    full = doc.flat.replace("\n", "")
+    starts, pos = [], 0  # 每一行在 full 裡的起點，用來把「出現的位置」換成「第幾行」
+    for text in doc.line_text:
+        starts.append(pos)
+        pos += len(text)
+    best = None  # (第幾行, 在 TYPE_TITLES 裡的順序, 類型)
+    for rank, (keyword, name) in enumerate(TYPE_TITLES):
+        i = full.find(keyword)
+        if i < 0:
+            continue
+        line = bisect.bisect_right(starts, i) - 1
+        if best is None or (line, rank) < best[:2]:
+            best = (line, rank, name)
+    if best:
+        return best[2]
+    for keyword, name in TYPE_CLUES:
+        if keyword in full:
             return name
     return ""
 
@@ -710,7 +734,7 @@ def find_date(doc: Doc, period_hint: tuple[int | None, int | None],
 # 把這些框重新分成幾列，看哪一列「剛好只有一組日期」。
 
 # 只用在這種發票。手開發票的日期是手寫的，用位置找會把讀錯的字湊成日期
-# （實測三個引擎在 20 張手開發票上這樣找出 10 個日期，其中 6 個是錯的），由第 6 節的裁切重讀處理；
+# （實測三個引擎在 20 張手開發票上這樣找出 9 個日期，其中 4 個是錯的），由第 6 節的裁切重讀處理；
 # 收銀機發票沒有這種版面
 LABEL_DATE_TYPES = {"電子計算機統一發票"}
 LABEL_DATE_WIDTH = 12    # 往「國」字右邊找幾個字寬。樣本裡「日」字最遠在 10 個字寬的位置
@@ -1153,7 +1177,7 @@ def number_from_crops(track_text: str, crop_results: list[list[dict]]) -> str:
 # 只用在這兩種發票。手開發票的號碼印在網底上，要靠 make_number_crops 去網底
 LINE_REREAD_TYPES = {"收銀機統一發票", "電子計算機統一發票"}
 
-LINE_REREAD_SCALE = 2  # 放大倍數。收銀機發票 10 張（Apple Vision）：1、1.5、2、3 倍各對 6、7、8、7 張
+LINE_REREAD_SCALE = 2  # 放大倍數。收銀機發票 10 張（Apple Vision，macOS 26）：1、1.5、2、3 倍各對 6、7、8、7 張
 
 # 字軌讀錯的號碼：獨立的 8 碼數字，前面緊接 1～3 個英數字（其中至少一個是英文字母，另外檢查）
 LINE_CANDIDATE = re.compile(r"(?P<prefix>[A-Za-z0-9]{0,3})(?P<digits>\d{8})(?!\d)")
@@ -1295,7 +1319,7 @@ def find_label_like_track(doc: Doc) -> dict | None:
 DATE_CROP_TYPES = {"二聯式發票", "三聯式發票"}
 
 # 哪些引擎要做這一步。手開發票 20 張的開立日期，加上這一步前後的「對／錯／空白」：
-#     Apple Vision  6/0/14 → 8/0/12
+#     Apple Vision  8/0/12 → 10/2/8（macOS 27；macOS 26 時是 6/0/14 → 8/0/12）
 #     EasyOCR       1/1/18 → 1/1/18（沒有進步，每張多花約 0.7 秒）
 #     PaddleOCR     7/3/10 → 8/5/7 （多對 1 張，也多錯 2 張）
 # 不想讓某個引擎做這一步，從這裡拿掉即可。
@@ -1410,12 +1434,12 @@ def needs_date_crop(fields: dict, engine: str) -> bool:
 # 補救：標籤的位置已經知道了，把「國」字右邊那一塊裁下來放大，用同一個引擎再辨識一次。
 
 # 哪些引擎要做這一步。電子計算機發票 6 張，這一步做了幾次、救回幾張：
-#     Apple Vision  做 1 次，救回 1 張（電子計算機發票4）
+#     Apple Vision  做 1 次，救回 0 張（macOS 27；macOS 26 時做 1 次，救回電子計算機發票4）
 #     EasyOCR       做 2 次，救回 0 張（每次多花約 0.5 秒）
 #     PaddleOCR     做 0 次（看位置就都找到了）
 # 不想讓某個引擎做這一步，從這裡拿掉即可。
 LABEL_CROP_ENGINES = {"apple", "easyocr", "paddle"}
-LABEL_CROP_SCALE = 2   # 放大倍數。Apple Vision 讀電子計算機發票4：1.5、2、3 倍裡只有 2 倍在兩種裁法下都讀對
+LABEL_CROP_SCALE = 2   # 放大倍數。Apple Vision（macOS 26）讀電子計算機發票4：1.5、2、3 倍裡只有 2 倍在兩種裁法下都讀對
 LABEL_CROP_MAX = 2     # 一張圖最多試幾個標籤（印了好幾聯時不必每一聯都重讀）
 
 
@@ -1580,20 +1604,34 @@ def extract_image(img, engine: str) -> tuple[dict, dict]:
     return finish(fields, "ocr")
 
 
+def pad(text: str, width: int) -> str:
+    """靠左補空白到指定寬度；中文字佔兩格，所以不能直接用 str.ljust。"""
+    w = sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+    return text + " " * max(width - w, 0)
+
+
 class TimeLog:
-    """指令列用的計時紀錄：累計每張圖的時間，最後印出總結。訊息印在 stderr。"""
+    """指令列用的計時紀錄：累計每張圖的時間，最後印出總結（有分組的話，再印出各組的小計）。訊息印在 stderr。"""
 
     def __init__(self, engine: str):
         self.engine = engine
         self.count = 0
         self.sums = {"barcode_s": 0.0, "ocr_s": 0.0, "rules_s": 0.0}
+        # 小計：分組名稱 → {"count": 張數, "barcode_s": …, "ocr_s": …, "rules_s": …}，依第一次出現的順序
+        self.groups: dict[str, dict] = {}
 
-    def add(self, name: str, timing: dict, verbose: bool = True) -> None:
+    def add(self, name: str, timing: dict, verbose: bool = True, group: str | None = None) -> None:
+        """記下一張圖的時間。group 是這張圖算在哪一組的小計（eval 用標註的發票類型）；None 表示不分組。"""
         if timing["model_load_s"] > 0:
             print(f"[時間] 模型載入（{self.engine}）：{timing['model_load_s']:.2f} 秒", file=sys.stderr)
         self.count += 1
         for k in self.sums:
             self.sums[k] += timing[k]
+        if group is not None:
+            sub = self.groups.setdefault(group, {"count": 0, **{k: 0.0 for k in self.sums}})
+            sub["count"] += 1
+            for k in self.sums:
+                sub[k] += timing[k]
         if verbose:
             work = timing["total_s"] - timing["model_load_s"]
             print(f"[時間] {name}：條碼 {timing['barcode_s']:.2f}｜OCR {timing['ocr_s']:.2f}｜"
@@ -1608,10 +1646,23 @@ class TimeLog:
         print(f"[時間] {self.engine}｜模型載入 {load}｜辨識擷取 {self.count} 張共 {total:.2f} 秒{avg}"
               f"（條碼 {self.sums['barcode_s']:.2f}、OCR {self.sums['ocr_s']:.2f}、規則 {self.sums['rules_s']:.2f}）",
               file=sys.stderr)
+        if self.groups:
+            # 各組的小計：格式跟上面的總計相同，各組加起來就是總計（模型載入只有一次，不分組）
+            print(f"[時間] {self.engine}｜各類型小計：", file=sys.stderr)
+            for name, sub in self.groups.items():
+                spent = sum(sub[k] for k in self.sums)
+                print(f"[時間]   {pad(name, 20)}{sub['count']:>4} 張共 {spent:>8.2f} 秒，平均每張 {spent / sub['count']:.2f} 秒"
+                      f"（條碼 {sub['barcode_s']:.2f}、OCR {sub['ocr_s']:.2f}、規則 {sub['rules_s']:.2f}）",
+                      file=sys.stderr)
 
 
-def extract_files(images: list[Path], engine: str, verbose: bool = True) -> dict[Path, dict]:
-    """指令列用：對多個圖檔擷取欄位，回傳 {圖片路徑: 欄位}，並把時間印在 stderr。"""
+def extract_files(images: list[Path], engine: str, verbose: bool = True,
+                  groups: dict[Path, str] | None = None) -> dict[Path, dict]:
+    """指令列用：對多個圖檔擷取欄位，回傳 {圖片路徑: 欄位}，並把時間印在 stderr。
+
+    groups 是 {圖片路徑: 分組名稱}：有給的話，時間除了總計，還會依分組印出小計
+    （eval 用標註的發票類型分組）。讀不了的圖沒有時間，不算在總計和小計裡。
+    """
     log = TimeLog(engine)
     out: dict[Path, dict] = {}
     # 時間印在 stderr、結果印在 stdout；兩者導到同一個地方時，先把 stdout 送出去，順序才不會亂
@@ -1628,7 +1679,7 @@ def extract_files(images: list[Path], engine: str, verbose: bool = True) -> dict
             print(f"[錯誤] {path}：{e}", file=sys.stderr)
             fields = {**{f: "" for f in FIELDS}, "source": "error"}
         else:
-            log.add(path.name, timing, verbose)
+            log.add(path.name, timing, verbose, groups.get(path) if groups else None)
         out[path] = fields
     log.summary()
     return out
@@ -1705,7 +1756,9 @@ def cmd_eval(args) -> int:
         names = [args.engine]
 
     for engine in names:
-        res = extract_files(images, engine, verbose=False)
+        # 時間的小計跟下面的準確率一樣，依「標註的」類型分組
+        res = extract_files(images, engine, verbose=False,
+                            groups={img: truth[img]["invoiceType"] for img in images})
         # 統計表：發票類型 → {"n": 張數, "whole": 整張全對的張數, 各欄位名稱: 該欄位答對的張數}
         # 依「標註的」類型分組（不是程式判斷的類型）
         stats: dict[str, dict[str, int]] = {}
@@ -1731,11 +1784,6 @@ def cmd_eval(args) -> int:
         # 表格：每個類型一列；「整張全對」以張為單位，其餘各欄是該欄位答對的張數
         def cell(k: int, m: int) -> str:
             return f"{k}/{m} {k / m:4.0%}"
-
-        def pad(text: str, width: int) -> str:
-            """靠左補空白到指定寬度；中文字佔兩格，所以不能直接用 str.ljust。"""
-            w = sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
-            return text + " " * max(width - w, 0)
 
         cols = ["whole", *FIELDS]
         print("  " + pad("類型", 20) + "".join(pad({"whole": "整張全對"}.get(c, c), 15) for c in cols))
