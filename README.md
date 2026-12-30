@@ -263,14 +263,15 @@ EasyOCR 和 PaddleOCR 第一次使用時會自動下載模型（EasyOCR 到 `~/.
 > **paddlepaddle 固定在 3.2.2。** 3.3.1 在 x86 的 CPU 上（Windows 11、Ryzen 9 8940HX、Python 3.13 實測）辨識時會出錯：
 > `NotImplementedError: ConvertPirAttribute2RuntimeAttribute not support [pir::ArrayAttribute<pir::DoubleAttribute>]`，
 > 這是它預設開啟的 oneDNN（MKL-DNN）加速造成的。設環境變數 `PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT=False` 關掉加速可以避開，
-> 但 41 張的辨識時間會從約 103 秒變成約 773 秒。3.2.2 開著加速可以正常執行，準確率相同（加上日期裁切之前量的，191/205）。
+> 但 45 張的辨識時間會從約 120 秒變成約 962 秒。3.2.2 開著加速可以正常執行，準確率相同（212/225）。
+> 2026-12-30 搭配 paddleocr 3.8.0 重試過，3.3.1 的錯誤還在。
 > `requirements-paddle.txt`、`Dockerfile`、`scripts/setup_mac.sh` 三處都固定同一個版本。
 
 離開虛擬環境用 `deactivate`。
 
 ### 在 Windows 上安裝
 
-在 Windows 11（Python 3.13.17）實測過：指令列的 `extract` 與 `eval`、測試（`pytest tests`，26 個全過）、REST API（EasyOCR 與 PaddleOCR 同時載入）、Demo 網頁（確認能啟動並連上 API，沒有實際在瀏覽器上傳檔案）。
+在 Windows 11（Python 3.13.17）實測過：指令列的 `extract` 與 `eval`、測試（`pytest tests`，248 個全過）、REST API（EasyOCR 與 PaddleOCR 同時載入）、Demo 網頁（確認能啟動並連上 API，沒有實際在瀏覽器上傳檔案）。
 
 ```powershell
 python -m venv .venv              # Python 3.13
@@ -280,6 +281,9 @@ python invoice_extract.py extract 發票.jpg --engine easyocr
 ```
 
 - **沒有 Apple Vision**，指令列的預設引擎不能用，要加 `--engine easyocr` 或 `--engine paddle`。REST API 的預設引擎會自動變成 EasyOCR。
+- **`eval` 和 `pytest` 要先設環境變數 `PYTHONUTF8=1`**（PowerShell：`$env:PYTHONUTF8 = '1'`）。`split.json` 和標註檔是 UTF-8，程式讀檔時沒有指定編碼，
+  Windows 會用系統的編碼（繁體中文是 cp950）去讀，出現 `UnicodeDecodeError: 'cp950' codec can't decode byte …`。
+  `pytest tests` 不設會有 2 個失敗（都在 `tests/test_eval_timing.py`），設了是 248 個全過。這份文件裡 Windows 的數字都是設了之後量的。
 - **`scripts/*.sh` 不能直接用**（路徑是 `.venv/bin/python`）。REST API 與 Demo 網頁要開兩個 PowerShell 視窗分別啟動：
 
   ```powershell
@@ -793,18 +797,39 @@ docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build
   PaddleOCR 裝的是 GPU 版時，偵測到顯示卡會自動使用。
 - 模型會佔用顯示卡的記憶體，行程結束才釋放。
 
-**實測**（Windows 11＋Docker Desktop／WSL2、Ryzen 9 8940HX、RTX 5070 Laptop 8 GB）。四種都用 `--target api --build-arg WITH_PADDLE=1` 建置，
-把樣本資料夾掛進容器執行 `invoice_extract.py eval`，全部 41 張、沒有設記憶體上限。準確率四種都跟直接執行相同（加上日期裁切之前量的：PaddleOCR 191/205，EasyOCR 132～133/205）。
+**實測**（Windows 11＋Docker Desktop／WSL2、Ryzen 9 8940HX、RTX 5070 Laptop 8 GB，2026-12-30）。四種都用 `--target api --build-arg WITH_PADDLE=1` 建置，
+把樣本資料夾掛進容器執行 `invoice_extract.py eval`，全部 45 張，一次只跑一個引擎，每種各跑兩次（`0` 跑了四次）；表中的範圍是各次的時間。
+`all` 那一列是兩個引擎在同一個行程裡依序跑（`--engine all`）。容器沒有設記憶體上限；WSL 虛擬機的上限設成 8 GB（原因見下方，`0` 的四次裡有兩次是設上限之前量的）。
 
-| `WITH_GPU` | EasyOCR 41 張 | PaddleOCR 41 張 | 顯示卡記憶體尖峰 | image 大小（各層合計／`docker images` 顯示） |
+| `WITH_GPU` | EasyOCR 45 張 | PaddleOCR 45 張 | 顯示卡記憶體尖峰 | image 大小（各層合計／`docker images` 顯示） |
 |---|---|---|---|---|
-| `0` | CPU，385～590 秒 | CPU，163～173 秒 | — | 約 3.7 GB／4.94 GB |
-| `easyocr` | GPU，71～94 秒 | CPU，78～152 秒 | 約 6.4 GB | 約 8.4 GB／12.5 GB |
-| `paddle` | CPU，約 580 秒 | GPU，26～34 秒 | 約 3.5 GB | 約 10.9 GB／17 GB |
-| `all`（兩個引擎在同一個行程） | GPU，93～102 秒 | GPU，56～66 秒 | 約 7.8 GB | 約 13.1 GB／20.5 GB |
+| `0` | CPU，336～388 秒 | CPU，96～121 秒 | — | 約 3.7 GB／5.01 GB |
+| `easyocr` | GPU，92～97 秒 | CPU，93～94 秒 | 約 5.5 GB | 約 8.4 GB／12.5 GB |
+| `paddle` | CPU，360～379 秒 | GPU，34～39 秒 | 約 3.4 GB | 約 11.0 GB／17.1 GB |
+| `all`（兩個引擎在同一個行程） | GPU，119～120 秒 | GPU，36～38 秒 | 約 7.9 GB | 約 13.1 GB／20.5 GB |
 
-- **`all` 幾乎用滿 8 GB 的顯示卡記憶體**，沒有餘裕；兩個引擎也都比各自獨佔 GPU 時慢（PaddleOCR 單獨跑是 33 秒）。顯示卡記憶體不到 12 GB 時，建議用 `easyocr` 或 `paddle`。
-- **CPU 的時間每次差很多**（同一個 image、同一個指令，EasyOCR 量到 385 秒也量到 590 秒；`easyocr` 的 image 裡 PaddleOCR 量到 78 秒也量到 152 秒），原因沒有查清，表中列的是量到的範圍。GPU 的時間比較穩定。
+- **準確率跟直接執行幾乎相同，同一個 image 每次的結果也都相同。** PaddleOCR 四種都是 212/225，錯誤明細跟直接在 Windows 上執行逐筆相同。
+  EasyOCR 用 GPU 的 `easyocr` 是 140/225，也跟直接執行逐筆相同；用 CPU 的 `0`、`paddle` 是 140/225（直接在 Windows 上用 CPU 是 138/225，差 2 個欄位）；
+  `all` 是 141/225，它裝的 PyTorch 版本不同。直接執行的數字見[速度對照](#速度對照macbook-pro-m5-與一台-windows-筆電僅供參考)。
+- **`all` 幾乎用滿 8 GB 的顯示卡記憶體**（尖峰 7870 MiB，顯示卡是 8151 MiB），沒有餘裕。同一個 image 裡兩個引擎分開跑，尖峰是 EasyOCR 6.1 GB、PaddleOCR 3.1 GB。
+  顯示卡記憶體不到 12 GB 時，建議用 `easyocr` 或 `paddle`。
+- **`all` 的 EasyOCR 比 `easyocr` 慢約兩成半**（119～120 秒對 92～97 秒）。在 `all` 的 image 裡單獨跑也是 118 秒，所以不是兩個引擎共用顯示卡造成的；
+  推測是 PyTorch 版本的差別（`all` 是 2.9.0＋CUDA 12.9，`easyocr` 是 2.14.1＋CUDA 13.0）。
+  PaddleOCR 在同一個行程裡是 36～38 秒，跟單獨跑（38 秒）、`paddle`（34～39 秒）差不多；41 張時量到過「同一個行程裡慢將近一倍」，這次沒有出現。
+- **CPU 的時間每次有一到三成的出入**（`0` 的四次：EasyOCR 是 336、355、356、388 秒，PaddleOCR 是 96、97、111、121 秒），GPU 的時間比較穩定。
+  41 張時量到過差一倍以上的情況（EasyOCR 385 秒與 590 秒），這次沒有出現，原因沒有查清。
+- **用 CPU 時，容器裡不比直接在 Windows 上執行慢**：EasyOCR 是 336～388 秒對 434～443 秒，PaddleOCR 是 93～121 秒對 119～123 秒。
+  用 GPU 時 EasyOCR 差不多（92～97 秒對 101 秒），PaddleOCR 在容器裡慢一些（34～39 秒對 28～32 秒）。
+- **建置 GPU 版時要留意 WSL 虛擬機占用的記憶體。** WSL 預設可以用到實體記憶體的一半（這台約 15 GB），建置 `easyocr` 時虛擬機占到 12.7 GB，
+  加上同時開著的瀏覽器等程式，這台 31 GB 的機器可用記憶體掉到 4 GB 以下。在 `%UserProfile%\.wslconfig` 寫入下面兩行、重新啟動 Docker Desktop 之後沒有再發生；
+  四種的建置和量測在 8 GB 的上限內都能完成。
+
+  ```ini
+  [wsl2]
+  memory=8GB
+  ```
+- **建置時間**（沒有快取、包含下載，跟網路速度有關）：`0` 約 4 分鐘，`paddle` 約 15 分鐘，`all` 約 19 分鐘；`easyocr` 中途重來過，沒有量到完整的一次。
+- **顯示卡記憶體尖峰**是在主機上用 `nvidia-smi` 每 0.5 秒記錄一次的最大值，包含桌面本來就占用的部分（量的時候是 0～0.2 GB）。
 - **GPU 版的 image 很大**，大部分是 NVIDIA 的 CUDA 套件（約 4.5 GB）和 `paddlepaddle-gpu` 本身（約 3.1 GB）。`docker images` 顯示的數字比各層合計大，是 Docker Desktop 的儲存方式造成的。
 - **`all` 的 `pip check` 會有警告**：`paddlepaddle-gpu` 指定的 CUDA 套件版本（例如 cuDNN 9.9.0.52）跟 PyTorch 2.9.0 要的（cuDNN 9.10.2.21）不同，image 裡裝的是 PyTorch 要的那一份。
   實測 PaddleOCR 用這一份可以正常執行，但這不是 Paddle 官方支援的組合。
@@ -928,8 +953,8 @@ OCR 套件（EasyOCR／PyTorch、PaddleOCR、Apple Vision）內部如果用 C/C+
 > 三聯式發票2 是範本（發票號碼 9 碼、統編 `88888888` 不符合檢查碼），不是真的發票，已從 `split.json` 移除，不列入計算。圖片和標註檔仍留在資料夾裡。
 
 > 樣本是分批加入的，最後加入的是 4 張電子計算機發票（3、5 放研究集，4、6 放驗證集）。
-> 這一章的數字都是用 45 張重跑的。還停在 41 張的只有需要另一台機器才能重跑的部分：
-> [速度對照](#速度對照macbook-pro-m5-與一台-windows-筆電僅供參考)、[Docker 的 GPU 測試](#用-nvidia-gpu選用)、[Windows 的安裝說明](#在-windows-上安裝)。
+> 這一章的數字都是用 45 張重跑的，包含 Windows 那台的[速度對照](#速度對照macbook-pro-m5-與一台-windows-筆電僅供參考)；[Docker 的 GPU 測試](#用-nvidia-gpu選用)也是 45 張。
+> 還停在 41 張的只有 [Windows 的安裝說明](#在-windows-上安裝)裡 REST API、Demo 網頁的實測。
 
 > **Apple Vision 的數字是在 macOS 27.3.1 上量的。** 它是系統內建的，辨識結果會隨 macOS 版本改變，
 > 見 [macOS 版本對 Apple Vision 的影響](#macos-版本對-apple-vision-的影響)。EasyOCR、PaddleOCR 不受系統版本影響。
@@ -1204,34 +1229,52 @@ EasyOCR 跑了三次是 255、266、276 秒，PaddleOCR 是 365、366、367 秒�
 
 ### 速度對照：MacBook Pro M5 與一台 Windows 筆電（僅供參考）
 
-- **Mac**：MacBook Pro（M5、32 GB 記憶體），直接執行。
-- **Windows**：Windows 11、AMD Ryzen 9 8940HX（16 核）、31 GB 記憶體、NVIDIA RTX 5070 Laptop（8 GB）、Python 3.13，直接執行（不經過 Docker）。
+- **Mac**：MacBook Pro（M5、32 GB 記憶體）、macOS 27.3.1，直接執行。數字就是[上一節](#速度macbook-pro-m5僅供參考)的。
+- **Windows**：Windows 11、AMD Ryzen 9 8940HX（16 核）、31 GB 記憶體、NVIDIA RTX 5070 Laptop（8 GB）、Python 3.13.17，直接執行（不經過 Docker）。
+  虛擬環境與套件版本見 [522 張那一章的對照](#與-windows-的速度對照)，是同一天、同一組環境量的。
 
-全部 41 張、不使用快取，一次只跑一個引擎。Windows 的每種設定只跑一次（EasyOCR 的 GPU 跑了三次：109、70、75 秒，表中是最後一次；
-第一次同時有別的辨識在跑）。
-**這一節還是 41 張時的數字**：時間和準確率都是加上日期裁切、發票號碼補找之前量的，Windows 還沒有用新的流程和 45 張重跑；
-表中 Mac 的數字也是當時同一批 41 張量的（不是上一節的 45 張），放在一起才能對照：
+全部 45 張、不使用快取，一次只跑一個引擎。Windows 是 2026-12-30 用現在的程式重跑的：每種設定各跑兩次（「關掉 oneDNN」那一列只跑一次），
+同一種設定兩次的辨識結果逐筆相同，表中的範圍是兩次的時間。
 
-| 引擎 | 機器 | 設定 | 模型載入 | 辨識擷取 41 張 | 平均每張 | 準確率（欄位） |
+| 引擎 | 機器 | 設定 | 模型載入 | 辨識擷取 45 張 | 平均每張 | 準確率（欄位） |
 |---|---|---|---|---|---|---|
-| Apple Vision | Mac | — | 約 0.3 秒 | 約 18 秒 | 約 0.45 秒 | 184/205 |
+| Apple Vision | Mac | — | 約 0.3 秒 | 約 21 秒 | 約 0.5 秒 | 187/225 |
 | Apple Vision | Windows | 不能使用 | — | — | — | — |
-| EasyOCR | Mac | — | 約 3 秒 | 約 204 秒 | 約 5.0 秒 | 132/205 |
-| EasyOCR | Windows | CPU（PyTorch 2.15.0） | 7.1 秒 | 309 秒 | 7.5 秒 | 132/205 |
-| EasyOCR | Windows | GPU（PyTorch 2.14.1，CUDA 13.0） | 5.6 秒 | 75 秒 | 1.8 秒 | 132/205 |
-| PaddleOCR（不合規，僅對照） | Mac | — | 約 3 秒 | 約 274 秒 | 約 6.7 秒 | 191/205 |
-| PaddleOCR（不合規，僅對照） | Windows | CPU，paddlepaddle 3.2.2 | 4.9 秒 | 103 秒 | 2.5 秒 | 191/205 |
-| PaddleOCR（不合規，僅對照） | Windows | CPU，paddlepaddle 3.3.1，關掉 oneDNN | 4.7 秒 | 773 秒 | 18.9 秒 | 191/205 |
-| PaddleOCR（不合規，僅對照） | Windows | GPU，paddlepaddle-gpu 3.2.2（CUDA 12.9） | 30.6 秒 | 37 秒 | 0.9 秒 | 191/205 |
+| EasyOCR | Mac | CPU | 約 3 秒 | 約 255～276 秒 | 約 5.7～6.1 秒 | 139/225 |
+| EasyOCR | Windows | CPU（PyTorch 2.16.0） | 3.9～4.0 秒 | 434～443 秒 | 9.6～9.9 秒 | 138/225 |
+| EasyOCR | Windows | GPU（PyTorch 2.14.1，CUDA 13.0） | 4.2～6.0 秒 | 101 秒 | 2.2～2.3 秒 | 140/225 |
+| PaddleOCR（不合規，僅對照） | Mac | CPU | 約 3 秒 | 約 367 秒 | 約 8.1 秒 | 212/225 |
+| PaddleOCR（不合規，僅對照） | Windows | CPU，paddlepaddle 3.2.2 | 4.0～4.4 秒 | 119～123 秒 | 2.7 秒 | 212/225 |
+| PaddleOCR（不合規，僅對照） | Windows | CPU，paddlepaddle 3.3.1，關掉 oneDNN | 3.9 秒 | 962 秒 | 21.4 秒 | 212/225 |
+| PaddleOCR（不合規，僅對照） | Windows | GPU，paddlepaddle-gpu 3.2.2（CUDA 12.9） | 8.1～16.6 秒 | 28～32 秒 | 0.6～0.7 秒 | 212/225 |
 
-- **最快的仍是 Mac 上的 Apple Vision**（約 18 秒）；Windows 上最快的 PaddleOCR GPU 版（37 秒）約為它的 2 倍時間。
-- **EasyOCR 在 Windows 上比 Mac 慢約 1.5 倍**，原因沒有查清。電源計畫、執行緒數（8／16／32）都試過，預設的 16 條已經是最快的；PyTorch 的 oneDNN、MKL 也都是啟用的。
-- **PaddleOCR 在 Windows 的 CPU 上比 Mac 快約 2.7 倍，GPU 快約 7.4 倍。** Mac 的數字是用哪一版 paddlepaddle 量的沒有記錄。
-- **PaddleOCR 在 x86 的 CPU 上靠 oneDNN 加速**，開著比關掉快約 7.5 倍。3.3.1 開著會出錯，所以版本固定在 3.2.2（見[本機安裝](#本機安裝)）。
-- **EasyOCR 用 GPU 比 CPU 快約 4 倍**（309 秒 → 75 秒），顯示卡記憶體尖峰約 6.1 GB（8 GB 的顯示卡）。準確率跟 Mac 的數字逐格相同（整張全對 9/41）。
-- **PaddleOCR GPU 的 37 秒裡有約 8 秒是條碼掃描**（在 CPU 上執行），OCR 本身約 29 秒。這個數字是在「paddlepaddle-gpu＋CPU 版 PyTorch」的環境量的。
+Windows 的時間花在哪裡（45 張合計）：
+
+| 引擎 | 設定 | 條碼掃描 | OCR | 顯示卡記憶體尖峰 |
+|---|---|---|---|---|
+| EasyOCR | CPU | 約 8 秒 | 425～435 秒 | — |
+| EasyOCR | GPU | 約 7.5 秒 | 約 93 秒 | 約 5.5 GB |
+| PaddleOCR（不合規，僅對照） | CPU，paddlepaddle 3.2.2 | 約 8 秒 | 111～114 秒 | — |
+| PaddleOCR（不合規，僅對照） | GPU | 約 7 秒 | 21～25 秒 | 約 3.5 GB |
+
+- **最快的仍是 Mac 上的 Apple Vision**（約 21 秒）；Windows 上最快的 PaddleOCR GPU 版（28～32 秒）約為它的 1.3～1.5 倍時間。
+- **EasyOCR 用 CPU 時，Windows 的時間約為 Mac 的 1.6～1.7 倍**（434～443 秒對 255～276 秒），原因沒有查清。
+  先前（41 張的時候）試過電源計畫、執行緒數（8／16／32），預設的 16 條已經是最快的；PyTorch 的 oneDNN、MKL 也都是啟用的。
+- **EasyOCR 用 GPU 比 CPU 快約 4.3 倍**（434 秒 → 101 秒），比 Mac 快約 2.5～2.7 倍。
+  顯示卡記憶體尖峰約 5.5 GB（8 GB 的顯示卡，開始前桌面已經占用 0.34 GB）；522 張那一批的尖峰是 7.9 GB，幾乎用滿。
+- **PaddleOCR 在 Windows 的 CPU 上比 Mac 快約 3 倍，GPU 快約 11～13 倍。** 上一節沒有記下 Mac 用的是哪一版 paddlepaddle（522 張那次是 3.2.2）。
+- **PaddleOCR 在 x86 的 CPU 上靠 oneDNN 加速**，開著比關掉快約 8 倍（119～123 秒對 962 秒），辨識結果逐筆相同。
+  3.3.1 開著會出錯（這次搭配 paddleocr 3.8.0 重試，錯誤相同），所以版本固定在 3.2.2（見[本機安裝](#本機安裝)）。
+- **PaddleOCR GPU 的 28～32 秒裡有約 7 秒是條碼掃描**（在 CPU 上執行），OCR 本身 21～25 秒。這個數字是在「paddlepaddle-gpu＋CPU 版 PyTorch」的環境量的。
+- **PaddleOCR GPU 第一次執行比較慢**：環境剛裝好的第一次是模型載入 16.6 秒、辨識 32.0 秒，第二次是 8.1 秒、28.3 秒。
+  辨識差的 3.7 秒幾乎都在排最前面的三聯式發票（6 張，7.9 秒對 4.4 秒）。522 張那一批也有同樣的情況。原因沒有查。
+- **條碼掃描在 Windows 上要 7～8 秒，Mac 約 3.3～3.5 秒。** 這一步只用 CPU，跟引擎、有沒有 GPU 都無關。
 - **這個環境裡兩個引擎不能同時用 GPU**（cuDNN 版本衝突，見[在 Windows 上安裝](#在-windows-上安裝)）；Docker 裡可以，見 [用 NVIDIA GPU](#用-nvidia-gpu選用)。
-- 準確率跟 Mac 上的數字相同；EasyOCR 用 CPU 時整張全對是 10/41（Mac 是 9/41），各欄位有 1 格的出入。
+- **PaddleOCR 的準確率跟 Mac 相同**（212/225、整張全對 32/45），各類型、各欄位的數字都跟[上面的表](#各類型各欄位全部-45-張)一樣。
+  CPU、GPU、3.3.1 關掉 oneDNN 三種設定的錯誤明細（13 筆）逐筆相同。
+- **EasyOCR 的準確率跟 Mac（139/225、整張全對 9/45）差 1 個欄位**，而且 CPU 和 GPU 不一樣（45 張裡有 6 張的結果不同）：
+  - GPU 是 140/225、整張全對 9/45。各類型、各欄位的數字只有收銀機發票的號碼不同（4/10，Mac 是 3/10）。
+  - CPU 是 138/225、整張全對 10/45。不同的都在三聯式發票：發票類型 5/6（Mac 是 6/6）、期別 5/6（4/6）、開立日期 1/6（0/6）、賣方統編 2/6（4/6）、整張全對 1/6（0/6）。
 
 ## 新驗證集（InvoiceTestData，522 張）
 
@@ -1403,36 +1446,82 @@ Apple Vision 是 macOS 27.3.1 的數字。PaddleOCR 不合規，僅供對照。
 
 ### 與 Windows 的速度對照
 
-Windows 的數字還沒有量，先留空。Mac 的數字就是上面兩節的。
+Mac 的數字就是上面兩節的。Windows 是 2026-12-30 量的：直接執行（不經過 Docker）、不使用快取，一次只跑一個引擎，每種設定各跑一次（PaddleOCR 的 GPU 版跑了兩次）。
 
 - **Mac**：MacBook Pro（M5、32 GB 記憶體）、macOS 27.3.1，直接執行。
-- **Windows**：待測（機器規格、PyTorch 與 paddlepaddle 的版本量的時候一起記下來）。
+- **Windows**：Windows 11、AMD Ryzen 9 8940HX（16 核）、31 GB 記憶體、NVIDIA RTX 5070 Laptop（8 GB）、Python 3.13.17、easyocr 1.7.2、paddleocr 3.8.0。
+  四種設定分別裝在三個虛擬環境裡（兩個引擎的 GPU 版不能裝在一起，見[在 Windows 上安裝](#在-windows-上安裝)）：
+
+  | 虛擬環境 | PyTorch | paddlepaddle | 用來量 |
+  |---|---|---|---|
+  | CPU | 2.16.0（CPU 版） | 3.2.2 | EasyOCR CPU、PaddleOCR CPU |
+  | EasyOCR 用 GPU | 2.14.1（CUDA 13.0） | 沒有裝 | EasyOCR GPU |
+  | PaddleOCR 用 GPU | 2.16.0（CPU 版） | paddlepaddle-gpu 3.2.2（CUDA 12.9） | PaddleOCR GPU |
 
 | 引擎 | 機器 | 設定 | 模型載入 | 辨識擷取 522 張 | 平均每張 | 整張全對 | 欄位準確率 |
 |---|---|---|---|---|---|---|---|
-| Apple Vision | Mac | — | 0.3 秒 | 77 秒 | 0.15 秒 | 405/522 | 2421/2610 |
+| Apple Vision | Mac | — | 0.3 秒 | 77 秒 | 0.15 秒<br>不含電子發票 0.34 秒 | 405/522 | 2421/2610 |
 | Apple Vision | Windows | 不能使用 | — | — | — | — | — |
-| EasyOCR | Mac | CPU | 2.3 秒 | 1016 秒 | 1.95 秒 | 330/522 | 2080/2610 |
-| EasyOCR | Windows | CPU | 待測 | 待測 | 待測 | 待測 | 待測 |
-| EasyOCR | Windows | GPU | 待測 | 待測 | 待測 | 待測 | 待測 |
-| PaddleOCR（不合規，僅對照） | Mac | CPU，paddlepaddle 3.2.2 | 3.1 秒 | 1476 秒 | 2.83 秒 | 451/522 | 2530/2610 |
-| PaddleOCR（不合規，僅對照） | Windows | CPU，paddlepaddle 3.2.2 | 待測 | 待測 | 待測 | 待測 | 待測 |
-| PaddleOCR（不合規，僅對照） | Windows | GPU | 待測 | 待測 | 待測 | 待測 | 待測 |
+| EasyOCR | Mac | CPU | 2.3 秒 | 1016 秒 | 1.95 秒<br>不含電子發票 5.38 秒 | 330/522 | 2080/2610 |
+| EasyOCR | Windows | CPU | 4.0 秒 | 1784 秒（29 分 44 秒） | 3.42 秒<br>不含電子發票 9.47 秒 | 331/522 | 2085/2610 |
+| EasyOCR | Windows | GPU | 4.1 秒 | 412 秒（6 分 52 秒） | 0.79 秒<br>不含電子發票 2.17 秒 | 332/522 | 2086/2610 |
+| PaddleOCR（不合規，僅對照） | Mac | CPU，paddlepaddle 3.2.2 | 3.1 秒 | 1476 秒 | 2.83 秒<br>不含電子發票 7.73 秒 | 451/522 | 2530/2610 |
+| PaddleOCR（不合規，僅對照） | Windows | CPU，paddlepaddle 3.2.2 | 4.0 秒 | 513 秒（8 分 33 秒） | 0.98 秒<br>不含電子發票 2.63 秒 | 451/522 | 2530/2610 |
+| PaddleOCR（不合規，僅對照） | Windows | GPU，paddlepaddle-gpu 3.2.2 | 4.5～5.0 秒 | 120～131 秒（約 2 分鐘） | 0.23～0.25 秒<br>不含電子發票 0.52～0.59 秒 | 451/522 | 2530/2610 |
+
+Windows 的時間花在哪裡（522 張合計）：
+
+| 引擎 | 設定 | 條碼掃描 | OCR | 顯示卡記憶體尖峰 |
+|---|---|---|---|---|
+| EasyOCR | CPU | 43 秒 | 1740 秒 | — |
+| EasyOCR | GPU | 41 秒 | 371 秒 | 約 7.9 GB |
+| PaddleOCR（不合規，僅對照） | CPU | 46 秒 | 467 秒 | — |
+| PaddleOCR（不合規，僅對照） | GPU | 39～40 秒 | 81～92 秒 | 約 5.0 GB |
 
 各類型平均每張的時間（秒）：
 
 | 類型 | 張數 | EasyOCR：Mac | EasyOCR：Windows CPU | EasyOCR：Windows GPU | PaddleOCR：Mac | PaddleOCR：Windows CPU | PaddleOCR：Windows GPU |
 |---|---|---|---|---|---|---|---|
-| 三聯式發票 | 8 | 6.63 | 待測 | 待測 | 8.58 | 待測 | 待測 |
-| 二聯式發票 | 26 | 6.69 | 待測 | 待測 | 10.80 | 待測 | 待測 |
-| 收銀機統一發票 | 104 | 4.47 | 待測 | 待測 | 6.13 | 待測 | 待測 |
-| 電子計算機統一發票 | 16 | 8.60 | 待測 | 待測 | 12.71 | 待測 | 待測 |
-| 電子發票 | 368 | 0.51 | 待測 | 待測 | 0.78 | 待測 | 待測 |
-| **合計** | 522 | 1.95 | 待測 | 待測 | 2.83 | 待測 | 待測 |
+| 三聯式發票 | 8 | 6.63 | 10.90 | 2.52 | 8.58 | 3.02 | 0.81 |
+| 二聯式發票 | 26 | 6.69 | 11.63 | 2.48 | 10.80 | 3.50 | 0.66 |
+| 收銀機統一發票 | 104 | 4.47 | 7.90 | 1.87 | 6.13 | 2.08 | 0.42 |
+| 電子計算機統一發票 | 16 | 8.60 | 15.50 | 3.42 | 12.71 | 4.58 | 0.83 |
+| 電子發票 | 368 | 0.51 | 0.88 | 0.21 | 0.78 | 0.29 | 0.11 |
+| **合計** | 522 | 1.95 | 3.42 | 0.79 | 2.83 | 0.98 | 0.23 |
+| **合計（不含電子發票）** | 154 | 5.38 | 9.47 | 2.17 | 7.73 | 2.63 | 0.52 |
+
+- **Windows 上最快的是 PaddleOCR 的 GPU 版**（120～131 秒），時間約為 Mac 上 Apple Vision（77 秒）的 1.6～1.7 倍。Windows 上合規的引擎只有 EasyOCR，GPU 版是 412 秒。
+- **EasyOCR 用 CPU 時，Windows 的時間約為 Mac 的 1.8 倍**（1784 秒對 1016 秒），各類型都是 1.6～1.8 倍。原因沒有查清，跟原本的 45 張看到的情況一樣。
+  改用 GPU 之後比 Windows 的 CPU 快約 4.3 倍，比 Mac 快約 2.5 倍。
+- **PaddleOCR 用 CPU 時，Windows 比 Mac 快約 2.9 倍**（513 秒對 1476 秒），GPU 再快約 4 倍，是 Mac 的 11～12 倍。
+- **條碼掃描在 Windows 上要 39～46 秒，Mac 是 20 秒。** 這一步只用 CPU，跟引擎、有沒有 GPU 都無關。
+  PaddleOCR 的 GPU 版有三成的時間（39～40 秒）是條碼掃描；電子發票那 368 張的 40 秒裡，條碼就占了 25～26 秒。
+- **EasyOCR 用 GPU 時顯示卡記憶體幾乎用滿**（尖峰 7853 MiB，顯示卡是 8151 MiB，開始前桌面已經占用 340 MiB）。
+  開始後不到 2 分鐘就升到這個數字，之後一直維持到結束。原本的 45 張尖峰是 5.5 GB，這批比較高。PaddleOCR 的尖峰是 4978 MiB。
+- **PaddleOCR 的準確率跟 Mac 完全相同**：各類型、各欄位的數字都一樣；CPU 一次、GPU 兩次的錯誤明細（80 筆）也逐筆相同。
+- **EasyOCR 的準確率跟 Mac 有幾格出入**，CPU 和 GPU 之間也不完全相同（522 張裡有 13 張的結果不一樣）：
+
+  | 欄位 | Mac | Windows CPU | Windows GPU |
+  |---|---|---|---|
+  | 整張全對 | 330/522 | 331/522 | 332/522 |
+  | 發票類型 | 467/522 | 467/522 | 467/522 |
+  | 發票號碼 | 392/522 | 393/522 | 392/522 |
+  | 期別 | 465/522 | 467/522 | 466/522 |
+  | 開立日期 | 365/522 | 363/522 | 366/522 |
+  | 賣方統編 | 391/522 | 395/522 | 395/522 |
+  | **合計** | 2080/2610 | 2085/2610 | 2086/2610 |
+
+  欄位準確率是 79.7%（Mac）對 79.9%（Windows），不影響前面[準確度](#準確度)的結論。
+  推測是同樣的模型在不同的 CPU、GPU 上算出來的數值有細微差異，沒有逐張查證。
+- **PaddleOCR 的 GPU 版兩次是 131 秒、120 秒。** 差的 11 秒都在排最前面的三聯式發票（8 張，第一次 17.5 秒、第二次 6.5 秒），其他類型兩次相差不到 1 秒。
+  第一次是環境剛裝好後第一次用 GPU 辨識這批圖，為什麼比較慢沒有查。上面「各類型」的表列的是第二次。
 
 在 Windows 上量的方法（PowerShell；環境的安裝與 GPU 的設定見[在 Windows 上安裝](#在-windows-上安裝)）：
 
 ```powershell
+# 一定要先設，不然讀 split.json 時會出現 UnicodeDecodeError（見「在 Windows 上安裝」）
+$env:PYTHONUTF8 = '1'
+
 # 一次只跑一個引擎。加 -q 不列錯誤明細，輸出只有二十行左右，直接看畫面就可以
 .venv\Scripts\python.exe invoice_extract.py eval InvoiceTestData --engine easyocr -q
 .venv\Scripts\python.exe invoice_extract.py eval InvoiceTestData --engine paddle -q
@@ -1444,7 +1533,8 @@ $env:EASYOCR_GPU = '1'
 
 - 要填的數字都在輸出裡：`[時間] 引擎｜模型載入…辨識擷取 522 張共…` 那一行是總計，下面的「各類型小計」是第二張表，`#####` 那一行是準確率。
 - 那台機器要有同一份 `InvoiceTestData/` 資料夾（含 `split.json`）。
-- 準確率也要一起記：EasyOCR、PaddleOCR 的結果理論上跟 Mac 相同，不同的話代表環境有差異（原本的樣本在 Windows 上就有 1 格的出入）。
+- PaddleOCR 的 GPU 版裝在另一個虛擬環境，指令相同，換成那個環境的 `python.exe`；偵測到顯示卡會自動使用，不用設環境變數。
+- 顯示卡記憶體的尖峰是另外開一個視窗執行 `nvidia-smi --query-gpu=memory.used --format=csv -lms 500` 記錄的，包含桌面本來就占用的部分。
 
 ## 樣本與標註
 
