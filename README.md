@@ -1638,7 +1638,8 @@ Demo 網頁：
 
 程式碼以 [MIT License](LICENSE) 授權。
 
-- **授權只涵蓋程式碼與文件。** `統一發票Samples/` 裡的發票圖片與標註是測試資料，上面的版面、店家資料、交易內容不屬於本專案，**不在 MIT 授權的範圍內**，僅供測試與重現準確率使用。
+- **授權只涵蓋程式碼與文件。** `統一發票Samples/`、`InvoiceTestData/` 裡的發票圖片與標註是測試資料，上面的版面、店家資料、交易內容不屬於本專案，**不在 MIT 授權的範圍內**，僅供測試與重現準確率使用。
+- **`InvoiceTestData/` 的來源**：522 張圖片大多蒐集自 Wikimedia 上公開的圖片，授權依各圖在 Wikimedia 上原本的標示；另有十幾張是實際的發票，敏感資料與品項、金額已經遮蓋。
 - **第三方套件各有自己的授權**，本專案沒有包含它們的原始碼，安裝時由 pip 取得：
   - Apache 2.0：EasyOCR、zxing-cpp、OpenCV、Streamlit、requests、python-multipart、PaddleOCR／PaddlePaddle（選用）
   - MIT：FastAPI、pydantic、pyobjc
