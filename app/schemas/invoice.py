@@ -23,7 +23,7 @@ class Timing(BaseModel):
 
     model_load_s: float = Field(..., description="這次請求花在載入模型的時間。模型只載入一次，已載入過就是 0")
     barcode_s: float = Field(..., description="條碼掃描")
-    ocr_s: float = Field(..., description="OCR 辨識（整張圖 + 裁切的號碼小圖）")
+    ocr_s: float = Field(..., description="OCR 辨識（整張圖 + 裁切的號碼、日期小圖）")
     rules_s: float = Field(..., description="規則擷取與裁切前處理")
     total_s: float = Field(..., description="以上合計")
 

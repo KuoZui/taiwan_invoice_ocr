@@ -26,11 +26,11 @@ import threading
 import time
 
 # 大圖先縮小再交給 PaddleOCR 的長邊上限（像素）。0 = 不縮小。
-# 實測：手機原尺寸照片（4032 像素）縮到 2000，辨識時間約為原本的 1/3.6，準確率沒有下降。
+# 實測：手機原尺寸照片（4032 像素）縮到 2000，辨識時間約為原本的 1/3.7，準確率沒有下降（45 張：212/225，不縮小 210/225）。
 PADDLE_MAX_SIDE = int(os.environ.get("PADDLE_MAX_SIDE", "2000"))
 # EasyOCR 也一樣，主要是為了記憶體。0 = 不縮小。
 # 實測（容器裡辨識一張 3024×4032 的照片）：不縮小尖峰約 5.9 GB，縮到 2000 約 4.2 GB，1600 約 3.2 GB；
-# 41 張樣本的準確率在 1280～不縮小之間沒有差別（131～132/205）。
+# 45 張樣本的準確率在 1280～不縮小之間沒有差別（136～139/225）。
 # 設 2560 以上沒有效果：EasyOCR 內部本來就會把找文字位置用的圖縮到 2560。
 EASYOCR_MAX_SIDE = int(os.environ.get("EASYOCR_MAX_SIDE", "1600"))
 # EasyOCR 是否使用 GPU（需安裝 CUDA 版 PyTorch）。預設不用。
@@ -100,7 +100,7 @@ class Engine:
     def recognize(self, img, crop: bool = False) -> list[dict]:
         """辨識一張圖（PIL.Image，RGB）。
 
-        crop=True 表示這是「裁切下來的發票號碼小圖」，引擎可以改用適合數字的設定。
+        crop=True 表示這是裁切下來的小圖（發票號碼、開立日期），引擎可以改用適合小圖的設定。
         回傳的每一筆：{"text": 文字, "confidence": 信心值, "box": 四個角的座標 [[x, y] × 4]}
         """
         self.load()
@@ -188,7 +188,7 @@ class EasyOCREngine(Engine):
         # （x86 的 Windows 實測：同一張圖 8 秒變 44 秒）。所以每次辨識前都設回來。
         if self._torch.get_num_threads() != self._threads:
             self._torch.set_num_threads(self._threads)
-        # 裁切的號碼小圖不縮小（本來就不大，而且數字需要解析度）
+        # 裁切的小圖不縮小（本來就不大，而且數字需要解析度）
         return self._cli.recognize(_bgr(img), reader, max_side=0 if crop else EASYOCR_MAX_SIDE)
 
 
@@ -210,7 +210,7 @@ class PaddleEngine(Engine):
         return paddle_ocr.load_model()
 
     def _recognize(self, model, img, crop: bool) -> list[dict]:
-        # 裁切的號碼小圖不縮小（本來就不大，而且數字需要解析度）
+        # 裁切的小圖不縮小（本來就不大，而且數字需要解析度）
         return self._cli.recognize(_bgr(img), model, max_side=0 if crop else PADDLE_MAX_SIDE)
 
 
